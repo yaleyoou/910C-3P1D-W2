@@ -14,7 +14,7 @@ roles+=(d)
 hosts+=("${SSH_D:-$D}")
 
 items=()
-for f in cluster.env cases.tsv agentx.sh bench.sh case.sh check_assets.sh fetch_assets.sh finish.sh logs.sh node.sh setup_nodes.sh stop.sh sync_code.sh watch.sh services tools dhook; do
+for f in cluster.env cases.tsv agentx.sh agentx_thinking.sh bench.sh case.sh check_assets.sh fetch_assets.sh finish.sh logs.sh node.sh setup_nodes.sh stop.sh sync_code.sh watch.sh services tools dhook; do
   [[ -e $f ]] && items+=("$f")
 done
 
