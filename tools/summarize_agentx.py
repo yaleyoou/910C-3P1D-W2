@@ -65,7 +65,8 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
         s_lo = samples[0]
         s_hi = samples[-1]
 
-    ps = [p for p in ('P1', 'P2', 'P3') if p in before]
+    ps = [p for p in ('P1', 'P2', 'P3', 'P4') if p in before]
+    ds_roles = [d for d in ('D', 'D2') if d in before]
     avg = lambda fn: time_mean(samples, lo, hi, fn)
     q_total = sum(s_hi[p]['query'] - s_lo[p]['query'] for p in ps)
     h_total = sum((s_hi[p]['local_hit'] - s_lo[p]['local_hit']) + (s_hi[p]['ext_hit'] - s_lo[p]['ext_hit']) for p in ps)
@@ -86,12 +87,18 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
 
     in_win = s['in_window']
     p_count = g.get('p_count', len(ps))
+    d_count = g.get('d_count', len(ds_roles) or 1)
     d_dp = g.get('d_dp', 1)
-    sparse_label = f"{g['sparse']}×{d_dp}" if d_dp > 1 else f"{g['sparse']}"
+    d_store_label = f"{g['ds']}×{d_count}" if d_count > 1 and g['ds'] > 0 else f"{g['ds']}"
+    sparse_mult = d_dp * d_count
+    sparse_label = f"{g['sparse']}×{sparse_mult}" if sparse_mult > 1 else f"{g['sparse']}"
+    d_cap_wait = avg(lambda x: sum(x[dr]['capacity'] for dr in ds_roles if dr in x))
+    d_store_avg = avg(lambda x: sum(x['master'].get(dr + '_segment_allocated_bytes', 0.0) for dr in ds_roles))
+    d_kv_avg = 100.0 * avg(lambda x: sum(x[dr]['kv_usage'] for dr in ds_roles if dr in x) / max(1, len(ds_roles)))
     return {
         '组别': g['case'],
-        'D Store / sparse（GiB）': f"{g['ds']} / {sparse_label}",
-        '总预算 GiB': g['ps'] * p_count + g['ds'] + g['sparse'] * d_dp,
+        'D Store / sparse（GiB）': f"{d_store_label} / {sparse_label}",
+        '总预算 GiB': g['ps'] * p_count + (g['ds'] + g['sparse'] * d_dp) * d_count,
         '并发 c': s['concurrency'],
         '时长 s': int(round(s['configured_duration_s'])),
         '3600s内完成请求': in_win['requests_completed'],
@@ -102,11 +109,11 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
         'TTFT P95 s': bucket['ttft_p95_s'] or 0.0,
         '平均 TPOT ms': bucket['tpot_mean_ms'] or 0.0,
         'P 平均排队数': sum(v['queue'] for v in per_p.values()),
-        'D 平均容量等待数': avg(lambda x: x['D']['capacity']),
+        'D 平均容量等待数': d_cap_wait,
         'P 合计前缀命中率 %': hit_pct,
         'P Store 平均占用 GiB': sum(v['store_GiB'] for v in per_p.values()),
-        'D Store 平均占用 GiB': avg(lambda x: x['master']['D_segment_allocated_bytes']),
-        'D 逻辑 KV 平均使用率 %': 100.0 * avg(lambda x: x['D']['kv_usage']),
+        'D Store 平均占用 GiB': d_store_avg,
+        'D 逻辑 KV 平均使用率 %': d_kv_avg,
     }
 
 

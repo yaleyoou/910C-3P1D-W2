@@ -262,6 +262,18 @@ def extract_run(
         req_failed = csum["requests_failed"]
         in_tokens = bucket["input_tokens"]
         out_tokens = bucket["output_tokens"]
+        stream_out_tokens = bucket.get("stream_output_tokens", out_tokens)
+        stream_out_tok_s = bucket.get("stream_out_tok_s", (stream_out_tokens / window_s) if window_s > 0 else 0.0)
+        itl_st = {
+            "mean": bucket.get("itl_mean_ms"),
+            "p50": bucket.get("itl_p50_ms"),
+            "p90": bucket.get("itl_p90_ms"),
+            "p95": bucket.get("itl_p95_ms"),
+            "p99": bucket.get("itl_p99_ms"),
+            "max": bucket.get("itl_max_ms"),
+        }
+        by_branch = bucket.get("by_branch")
+        snapshots = csum.get("snapshots")
         configured_c = csum["concurrency"]
         configured_dur_s = csum["configured_duration_s"]
         peak_inflight_reported = csum.get("peak_inflight_http")
@@ -278,6 +290,11 @@ def extract_run(
         req_failed = csum["failed"]
         in_tokens = csum["input_tokens"]
         out_tokens = csum["output_tokens"]
+        stream_out_tokens = out_tokens
+        stream_out_tok_s = out_tokens / window_s
+        itl_st = {"mean": None, "p50": None, "p90": None, "p95": None, "p99": None, "max": None}
+        by_branch = None
+        snapshots = None
         configured_c = csum["concurrency"]
         configured_dur_s = csum["duration_s"]
         peak_inflight_reported = csum.get("peak_inflight_http")
@@ -313,15 +330,20 @@ def extract_run(
         s_lo = samples[0]
         s_hi = samples[-1]
 
-    ps = [p for p in ("P1", "P2", "P3") if p in before]
+    ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
+    ds_roles = [d for d in ("D", "D2") if d in before] or (["D"] if "D" in before else [])
     p_count = g.get("p_count", len(ps))
+    d_count = g.get("d_count", len(ds_roles) or 1)
     p_dp = g.get("p_dp", 1)
     d_dp = g.get("d_dp", 1)
 
     has_p_running = any("running" in s[ps[0]] for s in samples) if ps else False
-    has_d_running = any("running" in s["D"] for s in samples)
-    has_d_waiting = any("waiting" in s["D"] for s in samples)
-    has_d_dp_metrics = any(isinstance(s["D"].get("dp_running"), list) and len(s["D"]["dp_running"]) > 0 for s in samples)
+    has_d_running = any(any("running" in s[dr] for dr in ds_roles if dr in s) for s in samples)
+    has_d_waiting = any(any("waiting" in s[dr] for dr in ds_roles if dr in s) for s in samples)
+    has_d_dp_metrics = any(
+        any(isinstance(s[dr].get("dp_running"), list) and len(s[dr]["dp_running"]) > 0 for dr in ds_roles if dr in s)
+        for s in samples
+    )
 
     per_p = {}
     q_tot = loc_tot = ext_tot = 0.0
@@ -348,21 +370,30 @@ def extract_run(
     p_wait_tot = time_stats(samples, lo, hi, lambda x: sum(x[p]["waiting"] for p in ps))
     p_run_tot = time_stats(samples, lo, hi, lambda x: sum(x[p]["running"] for p in ps)) if has_p_running else None
     p_store_tot = time_stats(samples, lo, hi, lambda x: sum(x["master"][p + "_segment_allocated_bytes"] for p in ps))
-    d_store_tot = time_stats(samples, lo, hi, lambda x: x["master"].get("D_segment_allocated_bytes", 0.0))
-    d_cap_wait = time_stats(samples, lo, hi, lambda x: x["D"]["capacity"])
-    d_wait_tot = time_stats(samples, lo, hi, lambda x: x["D"].get("waiting")) if has_d_waiting else None
-    d_run_tot = time_stats(samples, lo, hi, lambda x: x["D"].get("running")) if has_d_running else None
-    d_kv_pct = time_stats(samples, lo, hi, lambda x: 100.0 * x["D"]["kv_usage"])
+    d_store_tot = time_stats(samples, lo, hi, lambda x: sum(x["master"].get(dr + "_segment_allocated_bytes", 0.0) for dr in ds_roles))
+    d_cap_wait = time_stats(samples, lo, hi, lambda x: sum(x[dr]["capacity"] for dr in ds_roles if dr in x))
+    d_wait_tot = time_stats(samples, lo, hi, lambda x: sum(x[dr].get("waiting", 0.0) for dr in ds_roles if dr in x)) if has_d_waiting else None
+    d_run_tot = time_stats(samples, lo, hi, lambda x: sum(x[dr].get("running", 0.0) for dr in ds_roles if dr in x)) if has_d_running else None
+    d_kv_pct = time_stats(samples, lo, hi, lambda x: 100.0 * sum(x[dr]["kv_usage"] for dr in ds_roles if dr in x) / max(1, len(ds_roles)))
+
+    # Mooncake eviction counters delta + allocated sawtooth drops (>1 GiB)
+    ev_lo = s_lo.get("master", {}).get("eviction") or {}
+    ev_hi = s_hi.get("master", {}).get("eviction") or {}
+    ev_delta = {k: max(0.0, float(ev_hi.get(k, 0.0)) - float(ev_lo.get(k, 0.0))) for k in sorted(set(ev_lo) | set(ev_hi))}
+    alloc_series = [s["master"]["allocated"] for s in samples if lo <= s["time"] <= hi and "allocated" in s.get("master", {})]
+    alloc_drops = sum(1 for a, b in zip(alloc_series, alloc_series[1:]) if b < a - 1.0)
 
     d_dp_telemetry = {}
     if has_d_dp_metrics:
-        n_dp_m = max(len(s["D"].get("dp_running") or []) for s in samples)
-        for idx in range(n_dp_m):
-            d_dp_telemetry[f"DP{idx}"] = {
-                "running": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_running"][i] if i < len(x["D"].get("dp_running") or []) else None),
-                "waiting": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_waiting"][i] if i < len(x["D"].get("dp_waiting") or []) else None),
-                "kv_usage_pct": time_stats(samples, lo, hi, lambda x, i=idx: 100.0 * x["D"]["dp_kv_usage"][i] if i < len(x["D"].get("dp_kv_usage") or []) else None),
-            }
+        for dr in ds_roles:
+            prefix = f"{('D1' if dr == 'D' else dr)}:" if len(ds_roles) > 1 else ""
+            n_dp_m = max((len(s[dr].get("dp_running") or []) for s in samples if dr in s), default=0)
+            for idx in range(n_dp_m):
+                d_dp_telemetry[f"{prefix}DP{idx}"] = {
+                    "running": time_stats(samples, lo, hi, lambda x, dr=dr, i=idx: x[dr]["dp_running"][i] if dr in x and i < len(x[dr].get("dp_running") or []) else None),
+                    "waiting": time_stats(samples, lo, hi, lambda x, dr=dr, i=idx: x[dr]["dp_waiting"][i] if dr in x and i < len(x[dr].get("dp_waiting") or []) else None),
+                    "kv_usage_pct": time_stats(samples, lo, hi, lambda x, dr=dr, i=idx: 100.0 * x[dr]["dp_kv_usage"][i] if dr in x and i < len(x[dr].get("dp_kv_usage") or []) else None),
+                }
 
     # Resolve d.log / d-kv-summary.log
     repo = Path(__file__).resolve().parent.parent
@@ -450,21 +481,24 @@ def extract_run(
     p_bs_source = "metrics.jsonl" if (p_run_tot and p_run_tot["mean"] is not None) else ("p1 p.log" if p1_log_iters and p1_log_iters["total_iters"] > 0 else "N/A")
 
     p_store_cap = g["ps"] * p_count
-    d_store_cap = g["ds"]
-    d_sparse_total_cap = g["sparse"] * d_dp
+    d_store_cap = g["ds"] * d_count
+    d_sparse_total_cap = g["sparse"] * d_dp * d_count
 
     return {
         "run_path": str(pdir),
         "kind": kind,
         "scope": scope,
         "case": g["case"],
-        "topology": f"{p_count}P(DP{p_dp}xTP{16//p_dp})+1D(DP{d_dp}xTP{16//d_dp})",
+        "topology": f"{p_count}P(DP{p_dp}xTP{16//p_dp})+{d_count}D(DP{d_dp}xTP{16//d_dp})",
         "p_count": p_count,
+        "d_count": d_count,
         "p_dp": p_dp,
         "d_dp": d_dp,
+        "p_prefix_cache": g.get("p_prefix_cache", 1),
         "quota": {
             "p_store_per_node_gib": g["ps"],
             "p_store_total_gib": p_store_cap,
+            "d_store_per_node_gib": g["ds"],
             "d_store_gib": d_store_cap,
             "d_sparse_per_dp_gib": g["sparse"],
             "d_sparse_total_gib": d_sparse_total_cap,
@@ -478,9 +512,11 @@ def extract_run(
             "requests_failed": req_failed,
             "input_tokens": in_tokens,
             "output_tokens": out_tokens,
+            "stream_output_tokens": stream_out_tokens,
             "avg_input_tokens": (in_tokens / req_completed) if req_completed else 0.0,
             "avg_output_tokens": (out_tokens / req_completed) if req_completed else 0.0,
             "output_tok_s": out_tokens / window_s,
+            "stream_out_tok_s": stream_out_tok_s,
             "input_tok_s": in_tokens / window_s,
             "total_tok_s": (in_tokens + out_tokens) / window_s,
             "req_s": req_completed / window_s,
@@ -488,8 +524,11 @@ def extract_run(
         "latency": {
             "ttft_s": ttft_st,
             "tpot_ms": tpot_st,
+            "itl_ms": itl_st,
             "e2e_s": e2e_st,
         },
+        "by_branch": by_branch,
+        "snapshots": snapshots,
         "batch_and_queue": {
             "client_inflight_bs_mean": inflight["mean"],
             "client_inflight_bs_max": inflight["max"],
@@ -499,7 +538,7 @@ def extract_run(
             "d_running_bs_mean": d_bs_mean,
             "d_running_bs_p95": d_bs_p95,
             "d_running_bs_max": d_bs_max,
-            "d_running_bs_per_dp_mean": (d_bs_mean / d_dp) if d_bs_mean is not None else None,
+            "d_running_bs_per_dp_mean": (d_bs_mean / (d_dp * d_count)) if d_bs_mean is not None else None,
             "d_running_bs_source": d_bs_source,
             "p_waiting_mean": p_wait_tot["mean"],
             "p_waiting_max": p_wait_tot["max"],
@@ -522,6 +561,8 @@ def extract_run(
             "p_store_util_mean_pct": (100.0 * p_store_tot["mean"] / p_store_cap) if (p_store_cap and p_store_tot["mean"] is not None) else 0.0,
             "d_store_mean_gib": d_store_tot["mean"],
             "d_store_max_gib": d_store_tot["max"],
+            "eviction_metrics_delta": ev_delta,
+            "allocated_sawtooth_drops": alloc_drops,
         },
         "d_kv_and_indexer": {
             "source": kv_source,
@@ -531,19 +572,19 @@ def extract_run(
             "d_kv_usage_p95_pct": d_kv_pct["p95"],
             "d_kv_usage_max_pct": d_kv_pct["max"],
             "dram_alloc_per_dp_gib": per_dp_dram_alloc_gib,
-            "dram_alloc_total_gib": per_dp_dram_alloc_gib * d_dp,
+            "dram_alloc_total_gib": per_dp_dram_alloc_gib * d_dp * d_count,
             "dram_used_mean_per_dp_gib": dram_mean_per_dp,
             "dram_used_peak_per_dp_gib": dram_peak_per_dp,
-            "dram_used_mean_total_gib": dram_mean_per_dp * d_dp,
-            "dram_used_peak_total_gib": dram_peak_per_dp * d_dp,
+            "dram_used_mean_total_gib": dram_mean_per_dp * d_dp * d_count,
+            "dram_used_peak_total_gib": dram_peak_per_dp * d_dp * d_count,
             "hbm_avail_per_die_gib": avail_hbm_gib,
             "indexer_alloc_per_dp_gib": per_dp_idx_alloc_gib,
-            "indexer_alloc_total_logical_gib": per_dp_idx_alloc_gib * d_dp,
+            "indexer_alloc_total_logical_gib": per_dp_idx_alloc_gib * d_dp * d_count,
             "indexer_hbm_alloc_util_pct": hbm_util_alloc_pct,
             "indexer_used_mean_per_dp_gib": idx_mean_per_dp,
             "indexer_used_peak_per_dp_gib": idx_peak_per_dp,
-            "indexer_used_mean_total_logical_gib": idx_mean_per_dp * d_dp,
-            "indexer_used_peak_total_logical_gib": idx_peak_per_dp * d_dp,
+            "indexer_used_mean_total_logical_gib": idx_mean_per_dp * d_dp * d_count,
+            "indexer_used_peak_total_logical_gib": idx_peak_per_dp * d_dp * d_count,
             "dram_needed_to_fill_hbm_per_dp_gib": full_main_cfg_dp,
         },
         "per_p": per_p,
@@ -571,13 +612,14 @@ def flatten_row(r: dict) -> dict:
     return {
         "组别": r["case"],
         "拓扑": r["topology"],
-        "配额(PSt/DSt/Sp)": f"{q['p_store_total_gib']}/{q['d_store_gib']}/{q['d_sparse_per_dp_gib']}x{r['d_dp']}",
+        "配额(PSt/DSt/Sp)": f"{q['p_store_total_gib']}/{q['d_store_gib']}/{q['d_sparse_per_dp_gib']}x{r['d_dp'] * r.get('d_count', 1)}",
         "总预算GiB": q["total_budget_gib"],
         "并发c": t["concurrency_roots"],
         "窗口s": round(t["actual_window_s"], 1),
         "完成请求": t["requests_completed"],
         "失败": t["requests_failed"],
         "输出tok/s": round(t["output_tok_s"], 2),
+        "流式输出tok/s": round(t.get("stream_out_tok_s", t["output_tok_s"]), 2),
         "输入tok/s": round(t["input_tok_s"], 1),
         "TTFT均值s": round(l["ttft_s"]["mean"], 3) if l["ttft_s"]["mean"] is not None else None,
         "TTFT_P50s": round(l["ttft_s"]["p50"], 3) if l["ttft_s"]["p50"] is not None else None,
@@ -611,35 +653,43 @@ def render_single_markdown(r: dict) -> str:
     st = r["store"]
     kv = r["d_kv_and_indexer"]
 
+    d_cnt = r.get("d_count", 1)
     out = [
         f"# 详细性能与双池占用报告：{r['case']}（{r['topology']}）",
         "",
-        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}`",
-        f"- **配额**：P Store `{q['p_store_per_node_gib']} GiB × {r['p_count']} = {q['p_store_total_gib']} GiB` | D Store `{q['d_store_gib']} GiB` | D Sparse `{q['d_sparse_per_dp_gib']} GiB × {r['d_dp']} DP = {q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`**",
+        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}` | **P 本地 HBM APC**：`{'ON' if r.get('p_prefix_cache', 1) else 'OFF'}`",
+        f"- **配额**：P Store `{q['p_store_per_node_gib']} GiB × {r['p_count']} = {q['p_store_total_gib']} GiB` | D Store `{q.get('d_store_per_node_gib', q['d_store_gib'])} GiB × {d_cnt} = {q['d_store_gib']} GiB` | D Sparse `{q['d_sparse_per_dp_gib']} GiB × {r['d_dp']} DP × {d_cnt} D = {q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`**",
     ]
     tr = r.get("thinking_replay")
     if isinstance(tr, dict) and tr.get("enabled"):
         out.append(
             f"- **闭环 Thinking 解码复用**：`policy={tr.get('reuse_policy', 'preserve')}`, `out_scale={tr.get('out_scale', 1.0)}`, "
-            f"`extra_think={tr.get('extra_think_tokens', 0)}` | 复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | "
+            f"`out_clamp=[{tr.get('out_min', 0)},{tr.get('out_max', 0)}]`, `max_seq={tr.get('max_seq_tokens', 256000)}`, `strict_ids={tr.get('strict_token_ids', False)}` | "
+            f"复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | "
             f"复用解码 tokens `{tr.get('total_reused_decoded_tokens', 0):,}` "
             f"(`{100.0 * float(tr.get('decoded_reuse_ratio') or 0.0):.1f}%` of captured) | "
             f"来源 `{tr.get('token_id_sources', {})}`"
         )
+    itl = l.get("itl_ms") or {}
+    ev_str = (
+        ", ".join(f"{k}={v:.0f}" for k, v in (st.get("eviction_metrics_delta") or {}).items() if v > 0)
+        or f"allocated锯齿回落 {st.get('allocated_sawtooth_drops', 0)} 次"
+    )
     out += [
         "",
-        "## 1. 吞吐（Throughput）与延迟分位（TTFT / TPOT / E2E）",
+        "## 1. 吞吐（Throughput）与延迟分位（TTFT / TPOT / ITL / E2E）",
         "| 指标 | 数值 | 指标 | 数值 |",
         "|---|---:|---|---:|",
-        f"| **输出吞吐（Output Thpt）** | **{fmt(t['output_tok_s'], '.2f', ' tok/s')}** | **输入吞吐（Input Thpt）** | {fmt(t['input_tok_s'], '.1f', ' tok/s')} |",
-        f"| **总吞吐（Total Thpt）** | {fmt(t['total_tok_s'], '.1f', ' tok/s')} | **请求吞吐** | {fmt(t['req_s'], '.3f', ' req/s')} |",
+        f"| **完工输出吞吐（Output Thpt）** | **{fmt(t['output_tok_s'], '.2f', ' tok/s')}** | **实时流式输出吞吐（Stream Thpt）** | **{fmt(t.get('stream_out_tok_s'), '.2f', ' tok/s')}** |",
+        f"| **输入吞吐 / 总吞吐** | {fmt(t['input_tok_s'], '.1f')} / {fmt(t['total_tok_s'], '.1f', ' tok/s')} | **请求吞吐** | {fmt(t['req_s'], '.3f', ' req/s')} |",
         f"| **完成 / 失败请求** | `{t['requests_completed']:,}` / `{t['requests_failed']}` | **统计窗口 / 并发根树** | `{t['actual_window_s']:.1f} s` / `c={t['concurrency_roots']}` |",
-        f"| **平均输入 / 输出长度** | `{t['avg_input_tokens']:,.0f}` / `{t['avg_output_tokens']:,.0f}` tok | **总输入 / 输出 tokens** | `{t['input_tokens']:,}` / `{t['output_tokens']:,}` |",
+        f"| **平均输入 / 输出长度** | `{t['avg_input_tokens']:,.0f}` / `{t['avg_output_tokens']:,.0f}` tok | **总输入 / 输出 / 流式 tokens** | `{t['input_tokens']:,}` / `{t['output_tokens']:,}` / `{t.get('stream_output_tokens', t['output_tokens']):,}` |",
         f"| **TTFT 均值 / P50** | **{fmt(l['ttft_s']['mean'], '.2f', ' s')}** / {fmt(l['ttft_s']['p50'], '.2f', ' s')} | **TTFT P90 / P95 / P99 / Max** | {fmt(l['ttft_s']['p90'], '.2f')} / **{fmt(l['ttft_s']['p95'], '.2f')}** / {fmt(l['ttft_s']['p99'], '.2f')} / {fmt(l['ttft_s']['max'], '.2f', ' s')} |",
         f"| **TPOT 均值 / P50** | **{fmt(l['tpot_ms']['mean'], '.2f', ' ms')}** / {fmt(l['tpot_ms']['p50'], '.2f', ' ms')} | **TPOT P90 / P95 / P99 / Max** | {fmt(l['tpot_ms']['p90'], '.2f')} / **{fmt(l['tpot_ms']['p95'], '.2f')}** / {fmt(l['tpot_ms']['p99'], '.2f')} / {fmt(l['tpot_ms']['max'], '.2f', ' ms')} |",
-        f"| **E2E 均值 / P50 / P95** | {fmt(l['e2e_s']['mean'], '.2f')} / {fmt(l['e2e_s']['p50'], '.2f')} / {fmt(l['e2e_s']['p95'], '.2f', ' s')} | **客户端实际在途 BS（均/峰）** | **{fmt(b['client_inflight_bs_mean'], '.2f')}** / **{fmt(b['client_inflight_bs_max'], '.0f')}** |",
+        f"| **ITL 均值 / P50** | {fmt(itl.get('mean'), '.2f', ' ms')} / {fmt(itl.get('p50'), '.2f', ' ms')} | **ITL P90 / P95 / P99 / Max** | {fmt(itl.get('p90'), '.2f')} / {fmt(itl.get('p95'), '.2f')} / {fmt(itl.get('p99'), '.2f')} / {fmt(itl.get('max'), '.2f', ' ms')} |",
+        f"| **E2E 均值 / P50 / P95 / P99** | {fmt(l['e2e_s']['mean'], '.2f')} / {fmt(l['e2e_s']['p50'], '.2f')} / {fmt(l['e2e_s']['p95'], '.2f')} / {fmt(l['e2e_s']['p99'], '.2f', ' s')} | **客户端实际在途 BS（均/峰）** | **{fmt(b['client_inflight_bs_mean'], '.2f')}** / **{fmt(b['client_inflight_bs_max'], '.0f')}** |",
         "",
-        "## 2. P / D 实际 Running Batch、排队与前缀命中率",
+        "## 2. P / D 实际 Running Batch、排队、前缀命中率与 Mooncake 淘汰",
         "| 维度 | 均值 | P95 | 峰值 | 来源 / 说明 |",
         "|---|---:|---:|---:|---|",
         f"| **P Running Batch（合计）** | **{fmt(b['p_running_bs_mean'], '.2f')}** | - | **{fmt(b['p_running_bs_max'], '.0f')}** | `{b['p_running_bs_source']}` |",
@@ -648,7 +698,7 @@ def render_single_markdown(r: dict) -> str:
         f"| **D 总排队数 / 容量等待数** | {fmt(b['d_waiting_mean'], '.2f')} / **{fmt(b['d_capacity_wait_mean'], '.2f')}** | - | {fmt(b['d_waiting_max'], '.0f')} / {fmt(b['d_capacity_wait_max'], '.0f')} | `reason=capacity` 为 KV 水位限流等待 |",
         f"| **P 合计前缀命中率（总 = 本地 + Store）** | **{pc['total_hit_pct']:.2f}%** | - | - | 本地 HBM `{pc['local_hit_pct']:.2f}%` + Mooncake Store `{pc['ext_hit_pct']:.2f}%` |",
         f"| **P Store 对象占用（合计）** | **{fmt(st['p_store_mean_gib'], '.1f', ' GiB')}** ({st['p_store_util_mean_pct']:.1f}%) | - | {fmt(st['p_store_max_gib'], '.1f', ' GiB')} | 总注册 `{q['p_store_total_gib']} GiB` |",
-        f"| **D Store 对象占用** | {fmt(st['d_store_mean_gib'], '.1f', ' GiB')} | - | {fmt(st['d_store_max_gib'], '.1f', ' GiB')} | 配额 `{q['d_store_gib']} GiB` |",
+        f"| **D Store 对象占用 / Mooncake 淘汰** | {fmt(st['d_store_mean_gib'], '.1f', ' GiB')} | - | {fmt(st['d_store_max_gib'], '.1f', ' GiB')} | 配额 `{q['d_store_gib']} GiB`；淘汰：`{ev_str}` |",
         "",
         "## 3. D 节点 Indexer K（HBM）与主 KV（DRAM）精确占用",
         f"- **数据来源**：`{kv['source']}`" + (f" | **Indexer K 精度**：`{kv['indexer_kv_dtype']}`" if kv.get("indexer_kv_dtype") else "") + f" | **容量瓶颈判定**：**`{kv['limiter']}`**",
@@ -695,6 +745,22 @@ def render_single_markdown(r: dict) -> str:
             out.append(
                 f"| {eng} | {v['iters']:,} | {v['gen_bs_mean']:.2f} | {fmt(v['gen_bs_p95'], '.1f')} | {v['gen_bs_max']:.0f} | "
                 f"{v['iter_ms_mean']:.2f} | {fmt(v['iter_ms_p95'], '.2f')} | {v['kv_pct_mean']:.1f}% / {v['kv_pct_max']:.1f}% |"
+            )
+
+    if r.get("by_branch"):
+        out += [
+            "",
+            "## 7. `main` vs `subagent` 分流统计",
+            "| 分支 | 完成请求 | 输入 tokens | 输出 tokens | 复用解码 tokens | 客户端缓存命中率 | TTFT 均/P50/P90 (s) | TPOT 均值 (ms) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for br in ("main", "subagent"):
+            bv = r["by_branch"].get(br) or {}
+            out.append(
+                f"| `{br}` | {bv.get('requests_completed', 0):,} | {bv.get('input_tokens', 0):,} | {bv.get('output_tokens', 0):,} | "
+                f"{bv.get('reused_decoded_tokens', 0):,} | {fmt(bv.get('cached_pct'), '.2f', '%')} | "
+                f"{fmt(bv.get('ttft_mean_s'), '.2f')} / {fmt(bv.get('ttft_p50_s'), '.2f')} / {fmt(bv.get('ttft_p90_s'), '.2f')} | "
+                f"{fmt(bv.get('tpot_mean_ms'), '.2f')} |"
             )
 
     return "\n".join(out) + "\n"

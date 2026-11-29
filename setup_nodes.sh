@@ -7,22 +7,25 @@ set -euo pipefail
 cd "$(dirname "$0")"; base=$PWD
 [[ $base =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "Path must contain only [A-Za-z0-9_./-]: $base" >&2; exit 1; }
 source cluster.env
-if grep -Eq '^P1=CHANGE_|^P2=CHANGE_|^P3=CHANGE_|^D=CHANGE_' cluster.env; then
-  echo "Please fill real IPv4 addresses for P1, P2, P3, D in cluster.env first." >&2
+D=${D:-${D1:-}}
+SSH_D=${SSH_D:-${SSH_D1:-}}
+if grep -Eq '^P1=CHANGE_|^P2=CHANGE_|^P3=CHANGE_|^P4=CHANGE_|^D=CHANGE_|^D2=CHANGE_' cluster.env; then
+  echo "Please fill real IPv4 addresses for active P/D nodes in cluster.env first." >&2
   exit 1
 fi
 [[ -s image.tar.zst ]] || { echo "Missing image.tar.zst in $base" >&2; exit 1; }
-[[ -s data/checkpoints/W2/frozen/manifest.json ]] || { echo "Missing unpacked W2 data; run tar -xzf w2-data.tar.gz -C data first" >&2; exit 1; }
+[[ -s data/checkpoints/W2/frozen/manifest.json || -s data/traces.jsonl ]] || { echo "Missing unpacked W2 data or data/traces.jsonl" >&2; exit 1; }
 python3 tools/verify_runtime.py
 
 roles=(p1)
 hosts=(localhost)
 if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); fi
 if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); fi
-roles+=(d)
-hosts+=("${SSH_D:-$D}")
+if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); fi
+d_indices=()
+roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
+if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_indices+=("$((${#roles[@]} - 1))"); fi
 n_nodes=${#roles[@]}
-d_idx=$((n_nodes - 1))
 dkr=(docker)
 [[ -z ${DOCKER_HOST:-} ]] || dkr=(docker -H "$DOCKER_HOST")
 on() {
@@ -123,8 +126,11 @@ status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 test "$status" = 0
 
-echo "[4/4] Enabling NPU device-share on D and running preflight checks..."
-on_root "$d_idx" bash -c 'for card in {0..7}; do for chip in 0 1; do printf "y\n" | /usr/local/bin/npu-smi set -t device-share -i "$card" -c "$chip" -d 1 >/dev/null; done; done'
+echo "[4/4] Enabling NPU device-share on all D nodes and running preflight checks..."
+for di in "${d_indices[@]}"; do
+  echo "  enabling device-share on ${roles[$di]} (${hosts[$di]})..."
+  on_root "$di" bash -c 'for card in {0..7}; do for chip in 0 1; do printf "y\n" | /usr/local/bin/npu-smi set -t device-share -i "$card" -c "$chip" -d 1 >/dev/null; done; done'
+done
 for ((i=0; i<n_nodes; i++)); do
   on_root "$i" bash "$base/node.sh" check "${roles[$i]}" F1
 done

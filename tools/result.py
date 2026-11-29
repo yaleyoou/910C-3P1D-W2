@@ -30,7 +30,8 @@ def summarize(run, details=None, perf_only=False):
     lo,hi=s['first_send_unix'],s['last_done_unix']
     a=read(perf/'before.json');z=read(perf/'after.json')
     samples=[a]+rows(perf/'metrics.jsonl')+[z]
-    ps=[p for p in ('P1','P2','P3') if p in a]
+    ps=[p for p in ('P1','P2','P3','P4') if p in a]
+    ds_roles=[d for d in ('D','D2') if d in a]
     def diff(p,k):
         v=[r[p][k] for r in samples]
         assert all(y>=x for x,y in zip(v,v[1:])),(p,k,'counter reset')
@@ -47,15 +48,18 @@ def summarize(run, details=None, perf_only=False):
     if not perf_only:
         assert g==read(block/'params.json')
     p_count=g.get('p_count',len(ps))
+    d_count=g.get('d_count',len(ds_roles) or 1)
     d_dp=g.get('d_dp',1)
-    sparse_label=f"{g['sparse']}×{d_dp}" if d_dp>1 else f"{g['sparse']}"
-    result={'组别':g['case'],'D Store / sparse（GiB）':f"{g['ds']} / {sparse_label}",'总预算 GiB':g['ps']*p_count+g['ds']+g['sparse']*d_dp,
+    sparse_mult=d_dp*d_count
+    d_store_label=f"{g['ds']}×{d_count}" if d_count>1 and g['ds']>0 else f"{g['ds']}"
+    sparse_label=f"{g['sparse']}×{sparse_mult}" if sparse_mult>1 else f"{g['sparse']}"
+    result={'组别':g['case'],'D Store / sparse（GiB）':f"{d_store_label} / {sparse_label}",'总预算 GiB':g['ps']*p_count+(g['ds']+g['sparse']*d_dp)*d_count,
       '输出 tok/s':s['output_tokens_per_s'],'TTFT 均值 s':s['ttft_mean_s'],'TTFT P95 s':s['ttft_p95_s'],
       '平均 TPOT ms':s['tpot_mean_ms'],'P 平均排队数（三台合计）':sum(v['queue'] for v in per_p.values()),
-      'D 平均容量等待数':avg(lambda x:x['D']['capacity']),'P 合计前缀命中率 %':100*h/q,
+      'D 平均容量等待数':avg(lambda x:sum(x[dr]['capacity'] for dr in ds_roles if dr in x)),'P 合计前缀命中率 %':100*h/q,
       'P Store 平均占用 GiB':sum(v['store_GiB'] for v in per_p.values()),
-      'D Store 平均占用 GiB':avg(lambda x:x['master']['D_segment_allocated_bytes']),
-      'D 逻辑 KV 平均使用率 %':100*avg(lambda x:x['D']['kv_usage'])}
+      'D Store 平均占用 GiB':avg(lambda x:sum(x['master'].get(dr+'_segment_allocated_bytes',0.0) for dr in ds_roles)),
+      'D 逻辑 KV 平均使用率 %':100*avg(lambda x:sum(x[dr]['kv_usage'] for dr in ds_roles if dr in x)/max(1,len(ds_roles)))}
     if not perf_only:
         result.update({
           'D 平均活跃主 KV GiB':o['mean_active_GiB'],'平均重复量 GiB':o['mean_overlap_GiB'],'活跃主 KV 重复率 %':o['ratio_pct'],

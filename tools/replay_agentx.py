@@ -42,9 +42,21 @@ def token_block(epoch: int, root_idx: int, hash_id: int) -> tuple[int, ...]:
     return tuple(prefix + rest)
 
 
-def compute_target_out(leaf: dict, out_scale: float = 1.0, extra_think_tokens: int = 0) -> int:
-    raw_out = max(1, int(leaf.get('out', 1)))
+def compute_target_out(
+    leaf: dict,
+    out_scale: float = 1.0,
+    extra_think_tokens: int = 0,
+    out_min: int = 0,
+    out_max: int = 0,
+) -> int:
+    raw_out = int(leaf.get('out', 0))
+    if raw_out <= 0:
+        return 1
     scaled = int(round(raw_out * out_scale)) + int(extra_think_tokens)
+    if out_min > 0:
+        scaled = max(out_min, scaled)
+    if out_max > 0:
+        scaled = min(out_max, scaled)
     return max(1, scaled)
 
 
@@ -55,13 +67,17 @@ def build_prompt_ids(
     max_model_len: int,
     out_scale: float = 1.0,
     extra_think_tokens: int = 0,
+    out_min: int = 0,
+    out_max: int = 0,
+    max_seq_tokens: int = 0,
 ) -> tuple[list[int], int]:
+    seq_limit = min(max_model_len, max_seq_tokens) if max_seq_tokens > 0 else max_model_len
     n_in = int(leaf['in'])
-    n_out = compute_target_out(leaf, out_scale, extra_think_tokens)
-    if n_in >= max_model_len:
-        n_in = max_model_len - 1
-    if n_in + n_out > max_model_len:
-        n_out = max(1, max_model_len - n_in)
+    n_out = compute_target_out(leaf, out_scale, extra_think_tokens, out_min, out_max)
+    if n_in >= seq_limit:
+        n_in = seq_limit - 1
+    if n_in + n_out > seq_limit:
+        n_out = max(1, seq_limit - n_in)
     hashes = leaf['hash_ids']
     ids = [tok for h in hashes for tok in token_block(epoch, root_idx, int(h))]
     if len(ids) < n_in:
@@ -87,6 +103,29 @@ def _lcp_len(a: tuple[int, ...], b: tuple[int, ...]) -> int:
     return i
 
 
+def _token_lcp_len(
+    epoch: int,
+    root_idx: int,
+    hashes_a: tuple[int, ...],
+    len_a: int,
+    hashes_b: tuple[int, ...],
+    len_b: int,
+) -> tuple[int, int]:
+    """Return (block_lcp, exact_token_lcp) between two raw hash-synthesized prompts."""
+    b_lcp = _lcp_len(hashes_a, hashes_b)
+    lim = min(len_a, len_b)
+    tok_lcp = min(b_lcp * 64, lim)
+    if tok_lcp == b_lcp * 64 and tok_lcp < lim and b_lcp < len(hashes_a) and b_lcp < len(hashes_b):
+        blk_a = token_block(epoch, root_idx, hashes_a[b_lcp])
+        blk_b = token_block(epoch, root_idx, hashes_b[b_lcp])
+        rem = min(64, lim - tok_lcp)
+        j = 0
+        while j < rem and blk_a[j] == blk_b[j]:
+            j += 1
+        tok_lcp += j
+    return b_lcp, tok_lcp
+
+
 def build_closed_loop_prompt(
     epoch: int,
     root_idx: int,
@@ -96,20 +135,80 @@ def build_closed_loop_prompt(
     reuse_policy: str = 'preserve',
     out_scale: float = 1.0,
     extra_think_tokens: int = 0,
+    out_min: int = 0,
+    out_max: int = 0,
+    max_seq_tokens: int = 0,
 ) -> tuple[list[int], int, tuple[int, ...], array, int, int, int, str]:
     """Build prompt_ids splicing exact ancestor prompt + decoded tokens when prefix matches.
+
+    Policies:
+      - spec: Exact unified Preserved-Thinking benchmark contract:
+          When H_shared == len(P_raw_t), Prompt_{t+1} = (Prompt_t + Y_t) + DeltaU_{t+1}
+          where DeltaU_{t+1} = P_raw_{t+1}[H_shared:] (or last 64 tokens if empty).
+          Enforces MAX_SEQ_TOKENS guardrail by trimming tail DeltaU_{t+1} first, then
+          falling back to P_raw_{t+1}. Context rewind (H_shared < len(P_raw_t)) uses P_raw_{t+1}.
+      - preserve / fit: Legacy splicing policies.
 
     Returns:
         (prompt_ids, target_out, hashes, block_pos, best_idx, best_lcp, reused_decoded, match_kind)
     """
+    seq_limit = min(max_model_len, max_seq_tokens) if max_seq_tokens > 0 else max_model_len
     raw_in = int(leaf['in'])
-    target_out = compute_target_out(leaf, out_scale, extra_think_tokens)
-    max_in = max(1, max_model_len - 1)
+    target_out = compute_target_out(leaf, out_scale, extra_think_tokens, out_min, out_max)
+    max_in = max(1, seq_limit - 1)
     hashes = tuple(int(h) for h in leaf['hash_ids'])
     synth_ids = [tok for h in hashes for tok in token_block(epoch, root_idx, h)]
     if len(synth_ids) < min(raw_in, max_in):
         raise ValueError(f'hash_ids ({len(hashes)} blocks) shorter than in={raw_in}')
     raw_in = min(raw_in, len(synth_ids))
+
+    if reuse_policy == 'spec':
+        raw_seq = synth_ids[:raw_in]
+        best_idx = -1
+        best_b_lcp = 0
+        best_h_shared = 0
+        best_full = False
+        for idx, lin in enumerate(lineages):
+            b_lcp, h_shared = _token_lcp_len(epoch, root_idx, hashes, raw_in, lin.hash_ids, lin.orig_in)
+            if h_shared <= 0:
+                continue
+            is_full = (h_shared == lin.orig_in)
+            # Prefer full continuation (H_shared == len(P_raw_t)), then longest H_shared, then newest
+            if (is_full, h_shared, idx) > (best_full, best_h_shared, best_idx):
+                best_full = is_full
+                best_h_shared = h_shared
+                best_b_lcp = b_lcp
+                best_idx = idx
+
+        max_prompt_len = max(1, seq_limit - target_out)
+        if best_idx >= 0 and best_full:
+            anc = lineages[best_idx]
+            s_t = list(anc.prompt_ids) + list(anc.gen_ids)
+            delta_u = raw_seq[best_h_shared:]
+            if not delta_u:
+                delta_u = raw_seq[max(0, len(raw_seq) - 64):]
+            if len(s_t) + len(delta_u) <= max_prompt_len:
+                prompt_ids = s_t + delta_u
+                reused_decoded = len(anc.gen_ids)
+                match_kind = 'spec_append'
+            elif len(s_t) <= max_prompt_len:
+                room = max_prompt_len - len(s_t)
+                prompt_ids = s_t + delta_u[:room]
+                reused_decoded = len(anc.gen_ids)
+                match_kind = 'spec_trim_delta'
+            else:
+                prompt_ids = raw_seq[:min(raw_in, max_prompt_len)]
+                reused_decoded = 0
+                match_kind = 'spec_guard_fallback'
+        else:
+            prompt_ids = raw_seq[:min(raw_in, max_prompt_len)]
+            reused_decoded = 0
+            match_kind = 'fresh' if best_idx < 0 else 'spec_rewind'
+
+        if len(prompt_ids) + target_out > seq_limit:
+            target_out = max(1, seq_limit - len(prompt_ids))
+        bp = array('I', (min(b * 64, len(prompt_ids)) for b in range(len(hashes) + 1)))
+        return prompt_ids, target_out, hashes, bp, best_idx, best_b_lcp, reused_decoded, match_kind
 
     best_idx = -1
     best_lcp = 0
@@ -219,8 +318,8 @@ def build_closed_loop_prompt(
             reused_decoded = 0
             match_kind = 'partial_prefix'
 
-    if len(prompt_ids) + target_out > max_model_len:
-        target_out = max(1, max_model_len - len(prompt_ids))
+    if len(prompt_ids) + target_out > seq_limit:
+        target_out = max(1, seq_limit - len(prompt_ids))
     return prompt_ids, target_out, hashes, bp, best_idx, best_lcp, reused_decoded, match_kind
 
 
@@ -371,24 +470,112 @@ def percentile(vals: list[float], p: float) -> float | None:
     return s[min(len(s) - 1, int((len(s) - 1) * p))]
 
 
-def summarize_records(records: list[dict], window_s: float) -> dict:
+def summarize_hist(hist: Counter[float] | None) -> dict:
+    if not hist:
+        return {'count': 0, 'mean': None, 'p50': None, 'p90': None, 'p95': None, 'p99': None, 'max': None}
+    items = sorted(hist.items())
+    total = sum(c for _, c in items)
+    if total <= 0:
+        return {'count': 0, 'mean': None, 'p50': None, 'p90': None, 'p95': None, 'p99': None, 'max': None}
+    mean = sum(v * c for v, c in items) / total
+
+    def q(frac: float) -> float:
+        target = int((total - 1) * frac)
+        acc = 0
+        for v, c in items:
+            acc += c
+            if acc > target:
+                return float(v)
+        return float(items[-1][0])
+
+    return {
+        'count': total,
+        'mean': mean,
+        'p50': q(0.50),
+        'p90': q(0.90),
+        'p95': q(0.95),
+        'p99': q(0.99),
+        'max': float(items[-1][0]),
+    }
+
+
+def _branch_bucket(records: list[dict]) -> dict:
     ttfts = [r['ttft_s'] for r in records if r['ttft_s'] is not None]
     tpots = [r['tpot_ms'] for r in records if r['tpot_ms'] is not None]
     in_toks = sum(r['usage']['prompt_tokens'] for r in records)
     out_toks = sum(r['usage']['completion_tokens'] for r in records)
+    cached_toks = sum(
+        int(((r['usage'].get('prompt_tokens_details') or {}).get('cached_tokens')) or 0)
+        for r in records
+    )
+    reused_toks = sum(int(r.get('reused_decoded_tokens') or 0) for r in records)
     return {
         'requests_completed': len(records),
         'input_tokens': in_toks,
         'output_tokens': out_toks,
-        'window_s': window_s,
-        'output_tokens_per_s': (out_toks / window_s) if window_s > 0 else 0.0,
+        'cached_tokens': cached_toks,
+        'cached_pct': (100.0 * cached_toks / in_toks) if (in_toks > 0 and cached_toks > 0) else None,
+        'reused_decoded_tokens': reused_toks,
         'ttft_mean_s': statistics.fmean(ttfts) if ttfts else None,
         'ttft_p50_s': percentile(ttfts, 0.50),
+        'ttft_p90_s': percentile(ttfts, 0.90),
+        'tpot_mean_ms': statistics.fmean(tpots) if tpots else None,
+    }
+
+
+def summarize_records(
+    records: list[dict],
+    window_s: float,
+    stream_out_tokens: int | None = None,
+    itl_hist: Counter[float] | None = None,
+) -> dict:
+    ttfts = [r['ttft_s'] for r in records if r['ttft_s'] is not None]
+    tpots = [r['tpot_ms'] for r in records if r['tpot_ms'] is not None]
+    e2es = [r['latency_s'] for r in records if r.get('latency_s') is not None]
+    in_toks = sum(r['usage']['prompt_tokens'] for r in records)
+    out_toks = sum(r['usage']['completion_tokens'] for r in records)
+    itl = summarize_hist(itl_hist)
+    main_recs = [r for r in records if r.get('branch') == 'main']
+    sub_recs = [r for r in records if r.get('branch') != 'main']
+    s_toks = int(stream_out_tokens) if stream_out_tokens is not None else out_toks
+    return {
+        'requests_completed': len(records),
+        'input_tokens': in_toks,
+        'output_tokens': out_toks,
+        'stream_output_tokens': s_toks,
+        'window_s': window_s,
+        'output_tokens_per_s': (out_toks / window_s) if window_s > 0 else 0.0,
+        'input_tokens_per_s': (in_toks / window_s) if window_s > 0 else 0.0,
+        'stream_out_tok_s': (s_toks / window_s) if window_s > 0 else 0.0,
+        'ttft_mean_s': statistics.fmean(ttfts) if ttfts else None,
+        'ttft_p50_s': percentile(ttfts, 0.50),
+        'ttft_p90_s': percentile(ttfts, 0.90),
         'ttft_p95_s': percentile(ttfts, 0.95),
         'ttft_p99_s': percentile(ttfts, 0.99),
+        'ttft_max_s': max(ttfts) if ttfts else None,
         'tpot_mean_ms': statistics.fmean(tpots) if tpots else None,
         'tpot_p50_ms': percentile(tpots, 0.50),
+        'tpot_p90_ms': percentile(tpots, 0.90),
         'tpot_p95_ms': percentile(tpots, 0.95),
+        'tpot_p99_ms': percentile(tpots, 0.99),
+        'tpot_max_ms': max(tpots) if tpots else None,
+        'itl_mean_ms': itl['mean'],
+        'itl_p50_ms': itl['p50'],
+        'itl_p90_ms': itl['p90'],
+        'itl_p95_ms': itl['p95'],
+        'itl_p99_ms': itl['p99'],
+        'itl_max_ms': itl['max'],
+        'itl_samples': itl['count'],
+        'e2e_mean_s': statistics.fmean(e2es) if e2es else None,
+        'e2e_p50_s': percentile(e2es, 0.50),
+        'e2e_p90_s': percentile(e2es, 0.90),
+        'e2e_p95_s': percentile(e2es, 0.95),
+        'e2e_p99_s': percentile(e2es, 0.99),
+        'e2e_max_s': max(e2es) if e2es else None,
+        'by_branch': {
+            'main': _branch_bucket(main_recs),
+            'subagent': _branch_bucket(sub_recs),
+        },
     }
 
 
@@ -430,6 +617,7 @@ async def run_replay(args: argparse.Namespace) -> None:
     seq_counter = 0
 
     reuse_decoded = bool(args.reuse_decoded_tokens)
+    strict_token_ids = bool(args.strict_token_ids)
     return_token_ids_supported = True
     tokenizer_warned = False
     fallback_tok = FallbackTokenizer(args.tokenizer)
@@ -439,6 +627,24 @@ async def run_replay(args: argparse.Namespace) -> None:
     total_captured_decoded = 0
     turns_with_decoded_reuse = 0
 
+    snapshot_secs: list[float] = []
+    if args.snapshot_secs:
+        for tok in str(args.snapshot_secs).split(','):
+            tok = tok.strip()
+            if tok:
+                val = float(tok)
+                if 0 < val <= args.duration:
+                    snapshot_secs.append(val)
+    snapshot_secs = sorted(set(snapshot_secs))
+    snap_stream_tokens: dict[float, int] = {s: 0 for s in snapshot_secs}
+    snap_itl_hist: dict[float, Counter[float]] = {s: Counter() for s in snapshot_secs}
+    snapshots_written: dict[str, dict] = {}
+    stream_tokens_total = 0
+    stream_tokens_window = 0
+    itl_hist_all: Counter[float] = Counter()
+    itl_hist_window: Counter[float] = Counter()
+    t0_event = asyncio.Event()
+
     def time_up() -> bool:
         return deadline is not None and time.time() >= deadline
 
@@ -447,7 +653,12 @@ async def run_replay(args: argparse.Namespace) -> None:
     root_gen = iter_roots(Path(args.traces))
     root_lock = asyncio.Lock()
 
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector, trust_env=False) as session:
+    async with aiohttp.ClientSession(
+        timeout=timeout,
+        connector=connector,
+        trust_env=False,
+        read_bufsize=64 * 1024 * 1024,
+    ) as session:
         async def send_leaf(
             epoch: int,
             root_idx: int,
@@ -459,6 +670,7 @@ async def run_replay(args: argparse.Namespace) -> None:
             nonlocal running, peak_inflight, sent_count, t0, deadline, seq_counter
             nonlocal return_token_ids_supported, tokenizer_warned
             nonlocal total_reused_decoded, total_captured_decoded, turns_with_decoded_reuse
+            nonlocal stream_tokens_total, stream_tokens_window
             if time_up():
                 return False
 
@@ -482,6 +694,9 @@ async def run_replay(args: argparse.Namespace) -> None:
                     reuse_policy=args.reuse_policy,
                     out_scale=args.out_scale,
                     extra_think_tokens=args.extra_think_tokens,
+                    out_min=args.out_min,
+                    out_max=args.out_max,
+                    max_seq_tokens=args.max_seq_tokens,
                 )
             else:
                 prompt_ids, target_out = build_prompt_ids(
@@ -491,6 +706,9 @@ async def run_replay(args: argparse.Namespace) -> None:
                     args.max_model_len,
                     out_scale=args.out_scale,
                     extra_think_tokens=args.extra_think_tokens,
+                    out_min=args.out_min,
+                    out_max=args.out_max,
+                    max_seq_tokens=args.max_seq_tokens,
                 )
                 hashes = ()
                 block_pos = array('I')
@@ -530,6 +748,7 @@ async def run_replay(args: argparse.Namespace) -> None:
             if t0 is None:
                 t0 = start_unix
                 deadline = t0 + args.duration
+                t0_event.set()
             elif start_unix >= deadline:
                 return False
 
@@ -561,6 +780,7 @@ async def run_replay(args: argparse.Namespace) -> None:
                 for attempt in (0, 1):
                     first_tok = None
                     last_tok = None
+                    prev_tok = None
                     usage = None
                     finish_reason = None
                     streamed_chunks = 0
@@ -576,6 +796,7 @@ async def run_replay(args: argparse.Namespace) -> None:
                             if (
                                 attempt == 0
                                 and use_ret_ids
+                                and not strict_token_ids
                                 and resp.status in (400, 422)
                                 and (
                                     'return_token_ids' in err_text
@@ -615,9 +836,30 @@ async def run_replay(args: argparse.Namespace) -> None:
                                         text_parts.append(text_piece)
                                 if text_piece or has_toks:
                                     now = time.perf_counter()
+                                    wall_now = time.time()
+                                    n_tok = len(tok_ids) if has_toks else 1
+                                    stream_tokens_total += n_tok
+                                    if deadline is not None and wall_now <= deadline:
+                                        stream_tokens_window += n_tok
+                                    if t0 is not None:
+                                        rel_t = wall_now - t0
+                                        for snap_s in snapshot_secs:
+                                            if rel_t <= snap_s:
+                                                snap_stream_tokens[snap_s] += n_tok
+                                    if prev_tok is not None and n_tok > 0:
+                                        itl_bin = round(1000.0 * (now - prev_tok) / n_tok, 1)
+                                        itl_hist_all[itl_bin] += n_tok
+                                        if deadline is not None and wall_now <= deadline:
+                                            itl_hist_window[itl_bin] += n_tok
+                                        if t0 is not None:
+                                            rel_t = wall_now - t0
+                                            for snap_s in snapshot_secs:
+                                                if rel_t <= snap_s:
+                                                    snap_itl_hist[snap_s][itl_bin] += n_tok
                                     first_tok = first_tok or now
                                     last_tok = now
-                                    streamed_chunks += 1
+                                    prev_tok = now
+                                    streamed_chunks += n_tok
                                 finish_reason = choice.get('finish_reason') or finish_reason
                         break
 
@@ -634,6 +876,10 @@ async def run_replay(args: argparse.Namespace) -> None:
                 if reuse_decoded:
                     if gen_ids:
                         token_id_source = 'vllm_return_token_ids'
+                    elif strict_token_ids and comp_toks > 0:
+                        raise RuntimeError(
+                            f'Server omitted choices[].token_ids under --strict-token-ids (comp_toks={comp_toks})'
+                        )
                     elif text_parts:
                         gen_ids = fallback_tok.encode(''.join(text_parts))
                         if gen_ids:
@@ -661,7 +907,13 @@ async def run_replay(args: argparse.Namespace) -> None:
                         prompt_ids=prompt_arr,
                         gen_ids=array('I', gen_ids),
                     )
-                    update_lineages(lineages, best_idx, best_lcp, new_lin)
+                    update_lineages(
+                        lineages,
+                        best_idx,
+                        best_lcp,
+                        new_lin,
+                        max_lineages=8 if args.reuse_policy == 'spec' else 4,
+                    )
 
                 rec = {
                     'request_id': req_id,
@@ -764,6 +1016,38 @@ async def run_replay(args: argparse.Namespace) -> None:
                     if time_up():
                         break
 
+        async def snapshot_loop() -> None:
+            if not snapshot_secs:
+                return
+            await t0_event.wait()
+            assert t0 is not None
+            for snap_s in snapshot_secs:
+                wait_s = (t0 + snap_s) - time.time()
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                cutoff = t0 + snap_s
+                snap_recs = [r for r in results if r['end_unix'] <= cutoff]
+                snap_obj = {
+                    'snapshot_s': snap_s,
+                    'wall_time': time.time(),
+                    'requests_sent': sent_count,
+                    'requests_inflight': running,
+                    'requests_failed': len(errors),
+                    'peak_inflight_http': peak_inflight,
+                    'metrics': summarize_records(
+                        snap_recs,
+                        snap_s,
+                        stream_out_tokens=snap_stream_tokens[snap_s],
+                        itl_hist=snap_itl_hist[snap_s],
+                    ),
+                }
+                key = f'{int(snap_s)}s'
+                snapshots_written[key] = snap_obj
+                (out_dir / f'snapshot_{key}.json').write_text(
+                    json.dumps(snap_obj, indent=2) + '\n', encoding='utf-8'
+                )
+
+        snap_task = asyncio.create_task(snapshot_loop())
         workers = [asyncio.create_task(worker(s)) for s in range(args.concurrency)]
         try:
             if args.hard_stop:
@@ -778,6 +1062,8 @@ async def run_replay(args: argparse.Namespace) -> None:
                 w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
         finally:
+            snap_task.cancel()
+            await asyncio.gather(snap_task, return_exceptions=True)
             events_fp.close()
 
     if t0 is None:
@@ -804,13 +1090,28 @@ async def run_replay(args: argparse.Namespace) -> None:
         'first_send_unix': t0,
         'deadline_unix': deadline,
         'last_done_unix': last_done,
-        'in_window': summarize_records(in_window_recs, in_window_s),
-        'total_including_drain': summarize_records(results, total_s),
+        'in_window': summarize_records(
+            in_window_recs,
+            in_window_s,
+            stream_out_tokens=stream_tokens_window,
+            itl_hist=itl_hist_window,
+        ),
+        'total_including_drain': summarize_records(
+            results,
+            total_s,
+            stream_out_tokens=stream_tokens_total,
+            itl_hist=itl_hist_all,
+        ),
+        'snapshots': snapshots_written,
         'thinking_replay': {
             'enabled': reuse_decoded,
             'reuse_policy': args.reuse_policy if reuse_decoded else 'off',
             'out_scale': args.out_scale,
+            'out_min': args.out_min,
+            'out_max': args.out_max,
             'extra_think_tokens': args.extra_think_tokens,
+            'max_seq_tokens': args.max_seq_tokens,
+            'strict_token_ids': strict_token_ids,
             'turns_with_decoded_reuse': turns_with_decoded_reuse,
             'total_reused_decoded_tokens': total_reused_decoded,
             'total_captured_decoded_tokens': total_captured_decoded,
@@ -828,7 +1129,7 @@ async def run_replay(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description='Zero-delay AgentX trace replay for 3P1D vLLM cluster')
+    p = argparse.ArgumentParser(description='Zero-delay AgentX trace replay (standalone unified client for vLLM / SGLang)')
     p.add_argument('traces', help='Path to traces.jsonl')
     p.add_argument('out_dir', help='Output directory for events.jsonl and summary.json')
     p.add_argument('--url', default='http://127.0.0.1:8300/v1/completions')
@@ -838,8 +1139,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--grace-period', type=float, default=7200.0, help='Max drain seconds after duration')
     p.add_argument('--request-timeout', type=float, default=7200.0)
     p.add_argument('--max-model-len', type=int, default=256000)
+    p.add_argument('--max-seq-tokens', type=int, default=0, help='Safety guardrail max(prompt+out), e.g. 253952 (0=use max-model-len)')
     p.add_argument('--hard-stop', action='store_true', help='Cancel inflight requests at duration')
     p.add_argument('--fail-fast', action='store_true', help='Abort immediately on first HTTP error')
+    p.add_argument(
+        '--bench-spec',
+        action='store_true',
+        help='Apply unified Preserved-Thinking benchmark contract: reuse=spec, out=min(4096,max(1024,raw*2)), max_seq=253952, strict-token-ids, snapshots=3600,5400,7200',
+    )
     p.add_argument(
         '--reuse-decoded-tokens',
         action='store_true',
@@ -847,18 +1154,41 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         '--reuse-policy',
-        choices=('preserve', 'fit'),
+        choices=('spec', 'preserve', 'fit'),
         default='preserve',
-        help='preserve: keep all decoded tokens even on stripped-thinking turns (+2.6%% avg in); fit: never grow trace in length',
+        help='spec: exact unified benchmark append contract; preserve/fit: legacy splicing policies',
     )
     p.add_argument('--out-scale', type=float, default=1.0, help='Multiplier for target output tokens (default 1.0)')
+    p.add_argument('--out-min', type=int, default=0, help='Lower clamp for non-zero raw_out after scaling (0=disabled)')
+    p.add_argument('--out-max', type=int, default=0, help='Upper clamp for non-zero raw_out after scaling (0=disabled)')
     p.add_argument('--extra-think-tokens', type=int, default=0, help='Additive thinking tokens per turn (default 0)')
+    p.add_argument(
+        '--strict-token-ids',
+        action='store_true',
+        help='Require exact integer token_ids from server (forbid local tokenizer re-encoding fallback)',
+    )
+    p.add_argument(
+        '--snapshot-secs',
+        default='',
+        help='Comma-separated intermediate snapshot timestamps in seconds, e.g. 3600,5400,7200',
+    )
     p.add_argument(
         '--tokenizer',
         default='/models/glm-q',
-        help='Local tokenizer path used only if server does not return token_ids under return_token_ids=true',
+        help='Local tokenizer path used only if server does not return token_ids (disabled under --strict-token-ids)',
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if args.bench_spec:
+        args.reuse_decoded_tokens = True
+        args.reuse_policy = 'spec'
+        args.out_scale = 2.0
+        args.out_min = 1024
+        args.out_max = 4096
+        args.max_seq_tokens = 253952
+        args.strict_token_ids = True
+        if not args.snapshot_secs:
+            args.snapshot_secs = '3600,5400,7200'
+    return args
 
 
 if __name__ == '__main__':

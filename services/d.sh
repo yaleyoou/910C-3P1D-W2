@@ -6,7 +6,8 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 unset ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_USE_ASYNC_TRANSFER
-export VLLM_HOST_IP=$D HCCL_IF_IP=$D
+D_IP=${NODE_IP:-$D}
+export VLLM_HOST_IP=$D_IP HCCL_IF_IP=$D_IP
 export GLOO_SOCKET_IFNAME=$IFACE TP_SOCKET_IFNAME=$IFACE HCCL_SOCKET_IFNAME=$IFACE
 export HCCL_IF_BASE_PORT=54000 ASCEND_BASE_PORT=22000
 export ASCEND_CONNECT_TIMEOUT=10000 ASCEND_TRANSFER_TIMEOUT=10000
@@ -31,10 +32,10 @@ for sz in 2 4 8 16 32 48 64; do
 done
 dp_args=()
 if ((D_DP > 1)); then
-  dp_args=(--data-parallel-address "$D" --data-parallel-rpc-port 29550)
+  dp_args=(--data-parallel-address "$D_IP" --data-parallel-rpc-port 29550)
 fi
 exec vllm serve /models/glm-q \
-    --host $D \
+    --host $D_IP \
     --port 8200 \
     --served-model-name glm-5 \
     --tensor-parallel-size "$D_TP" \

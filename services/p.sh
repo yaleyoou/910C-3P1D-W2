@@ -39,6 +39,11 @@ exec > /run-data/logs/p.log 2>&1
 P_DP=${P_DP:-1}
 P_TP=$((16 / P_DP))
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
+P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
+apc_flag=--enable-prefix-caching
+if [[ $P_PREFIX_CACHE == 0 ]]; then
+  apc_flag=--no-enable-prefix-caching
+fi
 dp_args=()
 if ((P_DP > 1)); then
   dp_args=(--data-parallel-address "$NODE_IP" --data-parallel-rpc-port 29540)
@@ -64,7 +69,7 @@ exec vllm serve /models/glm-q \
     --block-size 128 \
     --gpu-memory-utilization 0.90 \
     --enable-chunked-prefill \
-    --enable-prefix-caching \
+    "$apc_flag" \
     --enable-logging-iteration-details \
     --enforce-eager \
     --generation-config vllm \
