@@ -65,7 +65,7 @@ exec vllm serve /models/glm-q \
     --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
     --max-model-len 256000 \
     --max-num-seqs 16 \
-    --max-num-batched-tokens 4096 \
+    --max-num-batched-tokens "$P_MAX_NUM_BATCHED_TOKENS" \
     --block-size 128 \
     --gpu-memory-utilization 0.90 \
     --enable-chunked-prefill \

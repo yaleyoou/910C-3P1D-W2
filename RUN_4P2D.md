@@ -6,6 +6,34 @@
 > - **全集群对称预算**：`6 × 640 GiB = 3,840 GiB (3.75 TiB)`（`2,816 GiB Mooncake Store + 1,024 GiB HiSparse`）
 > - **精度与回放契约**：主 KV `bfloat16`、Indexer K `bf16`；`AGENTX_BENCH_SPEC=1` 自动启用 Preserved Thinking 统一契约（`reuse=spec`、`out=min(4096,max(1024,raw*2))`、`max_seq=253952`、`strict-token-ids`、`3600/5400/7200s` 快照）。
 
+## 3 TiB 配额组 `B4P2D_3T`
+
+沿用已有的六节点 `cluster.env`，四台 P 为 `DP2 × TP8`，两台 D 为 `DP4 × TP4`，Indexer K 为 BF16。
+
+| 配置 | 生效值 |
+|---|---|
+| P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
+| P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
+| Mooncake Store | 每台 P 384 GiB，四台合计 1536 GiB |
+| D 的 HiSparse 主 KV 池 | 每 DP 192 GiB，每台 768 GiB，两台合计 1536 GiB |
+| D 的 Mooncake Store | 0 GiB |
+
+两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
+组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
+
+在 P1 更新代码和 `cases.tsv` 后同步并运行。
+
+```bash
+bash sync_code.sh
+AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D_3T smoke3t 120 32
+```
+
+正式两小时回放使用独立的 trial 名称。
+
+```bash
+AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D_3T r1 7200 128
+```
+
 ---
 
 ## 步骤 1：在控制机 `61.28.30.27 (P1)` 更新最新脚本

@@ -73,10 +73,16 @@ D_TP=$((16 / D_DP))
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 case $INDEXER_KV_DTYPE in bf16|int8) ;; *) echo "cluster.env: INDEXER_KV_DTYPE=$INDEXER_KV_DTYPE must be bf16 or int8" >&2; exit 1 ;; esac
 max_sparse=$((4096 / D_TP))
+P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-4096}
+P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
 if [[ -n ${3:-} ]]; then
-  read -r D_STORE SPARSE CASE_P_STORE < <(awk -v g="$3" '$1 !~ /^#/ && $1 != "case" && $1==g{print $2,$3,$4; exit}' cases.tsv)
+  read -r D_STORE SPARSE CASE_P_STORE CASE_P_BATCHED_TOKENS CASE_P_PREFIX_CACHE < <(
+    awk -v g="$3" '$1 !~ /^#/ && $1 != "case" && $1==g{print $2,$3,$4,$5,$6; exit}' cases.tsv
+  )
   [[ -n ${D_STORE:-} && -n ${SPARSE:-} ]] || { echo "Unknown case '$3' in cases.tsv" >&2; exit 1; }
-  if [[ -n ${CASE_P_STORE:-} ]]; then P_STORE=$CASE_P_STORE; fi
+  P_STORE=${CASE_P_STORE:-$P_STORE}
+  P_MAX_NUM_BATCHED_TOKENS=${CASE_P_BATCHED_TOKENS:-$P_MAX_NUM_BATCHED_TOKENS}
+  P_PREFIX_CACHE=${CASE_P_PREFIX_CACHE:-$P_PREFIX_CACHE}
   ((SPARSE > 0 && SPARSE <= max_sparse)) || { echo "$ROLE: D_sparse_GiB=$SPARSE must be in 1..$max_sparse (DP=$D_DP TP=$D_TP 4 TiB MemFabric limit)" >&2; exit 1; }
   if [[ $ROLE == d || $ROLE == d2 ]] && ((D_STORE > 0)); then
     if /usr/local/bin/npu-smi info -t device-share -i 0 -c 0 2>/dev/null | grep -qi 'false'; then
@@ -85,12 +91,11 @@ if [[ -n ${3:-} ]]; then
     fi
   fi
 fi
-P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
-case $P_PREFIX_CACHE in 0|1) ;; *) echo "cluster.env: P_PREFIX_CACHE=$P_PREFIX_CACHE must be 0 or 1" >&2; exit 1 ;; esac
+case $P_PREFIX_CACHE in 0|1) ;; *) echo "P_PREFIX_CACHE=$P_PREFIX_CACHE must be 0 or 1" >&2; exit 1 ;; esac
 if [[ $ROLE == d || $ROLE == d2 ]]; then
   echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16 indexer=$INDEXER_KV_DTYPE)"
 else
-  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 indexer=$INDEXER_KV_DTYPE p_apc=$P_PREFIX_CACHE)"
+  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 indexer=$INDEXER_KV_DTYPE p_apc=$P_PREFIX_CACHE p_batched_tokens=$P_MAX_NUM_BATCHED_TOKENS)"
 fi
 [[ $action != check ]] || exit 0
 CASE=${3:?F1}; PHASE=${4:?cal|perf|blocks}; TRIAL=${5:?r1}
@@ -101,8 +106,8 @@ mkdir -p "$(dirname "$output")"; mkdir "$output"; mkdir "$output/logs"
 chmod a+rX "$PWD/runs" "$PWD/runs/$CASE" "$PWD/runs/$CASE/$TRIAL" "$PWD/runs/$CASE/$TRIAL/$PHASE" "$output" "$output/logs" 2>/dev/null || true
 cp cluster.env cases.tsv "$output/"
 D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-16}
-export P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE
-args=(); for var in P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE; do args+=(-e "$var"); done
+export P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS
+args=(); for var in P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
   -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \
