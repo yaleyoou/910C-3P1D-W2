@@ -512,6 +512,7 @@ def extract_run(
         "p_dp": p_dp,
         "d_dp": d_dp,
         "p_prefix_cache": g.get("p_prefix_cache", 1),
+        "p_max_num_batched_tokens": g.get("p_max_num_batched_tokens", 4096),
         "quota": {
             "p_store_per_node_gib": g["ps"],
             "p_store_total_gib": p_store_cap,
@@ -675,7 +676,7 @@ def render_single_markdown(r: dict) -> str:
     out = [
         f"# 详细性能与双池占用报告：{r['case']}（{r['topology']}）",
         "",
-        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}` | **P 本地 HBM APC**：`{'ON' if r.get('p_prefix_cache', 1) else 'OFF'}`",
+        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}` | **P 本地 HBM APC**：`{'ON' if r.get('p_prefix_cache', 1) else 'OFF'}` | **P Chunked Prefill**：`{r.get('p_max_num_batched_tokens', 4096)}`",
         f"- **配额**：P Store `{q['p_store_per_node_gib']} GiB × {r['p_count']} = {q['p_store_total_gib']} GiB` | D Store `{q.get('d_store_per_node_gib', q['d_store_gib'])} GiB × {d_cnt} = {q['d_store_gib']} GiB` | D Sparse `{q['d_sparse_per_dp_gib']} GiB × {r['d_dp']} DP × {d_cnt} D = {q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`**",
     ]
     tr = r.get("thinking_replay")

@@ -47,7 +47,7 @@ while time.time() < deadline:
     time.sleep(3)
 sys.exit(f"Timed out waiting for Mooncake Store segments to register: {last_err}")
 PY
-python3 -c 'import os,json;ps=[k for k in ["P1","P2","P3","P4"] if os.environ.get(k)];ds=[k for k in ["D","D2"] if os.environ.get(k)];open("/run-data/params.json","w").write(json.dumps({"case":os.environ["CASE"],"ps":int(os.environ["P_STORE"]),"p_count":len(ps),"d_count":len(ds),"ds":int(os.environ["D_STORE"]),"sparse":int(os.environ["SPARSE"]),"p_dp":int(os.environ.get("P_DP","1")),"d_dp":int(os.environ.get("D_DP","1")),"indexer_kv_dtype":os.environ.get("INDEXER_KV_DTYPE","bf16"),"p_prefix_cache":int(os.environ.get("P_PREFIX_CACHE","1")),"hosts":[os.environ[k] for k in ps+ds]}))'
+python3 -c 'import os,json;ps=[k for k in ["P1","P2","P3","P4"] if os.environ.get(k)];ds=[k for k in ["D","D2"] if os.environ.get(k)];open("/run-data/params.json","w").write(json.dumps({"case":os.environ["CASE"],"ps":int(os.environ["P_STORE"]),"p_count":len(ps),"d_count":len(ds),"ds":int(os.environ["D_STORE"]),"sparse":int(os.environ["SPARSE"]),"p_dp":int(os.environ.get("P_DP","1")),"d_dp":int(os.environ.get("D_DP","1")),"indexer_kv_dtype":os.environ.get("INDEXER_KV_DTYPE","bf16"),"p_prefix_cache":int(os.environ.get("P_PREFIX_CACHE","1")),"p_max_num_batched_tokens":int(os.environ.get("P_MAX_NUM_BATCHED_TOKENS","4096")),"hosts":[os.environ[k] for k in ps+ds]}))'
 if [[ $PHASE == cal ]]; then
   pids=()
   trap 'for x in "${pids[@]}"; do kill "$x" 2>/dev/null || true; done' EXIT

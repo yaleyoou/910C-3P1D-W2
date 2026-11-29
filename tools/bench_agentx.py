@@ -70,7 +70,7 @@ else:
     'd_dp': int(os.environ.get('D_DP', '1')),
     'indexer_kv_dtype': os.environ.get('INDEXER_KV_DTYPE', 'bf16'),
     'p_prefix_cache': int(os.environ.get('P_PREFIX_CACHE', '1')),
-    'p_max_num_batched_tokens': int(os.environ['P_MAX_NUM_BATCHED_TOKENS']),
+    'p_max_num_batched_tokens': int(os.environ.get('P_MAX_NUM_BATCHED_TOKENS', '4096')),
     'hosts': [os.environ[k] for k in active_roles],
     'duration_s': float(duration),
     'concurrency': int(concurrency),

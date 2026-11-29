@@ -40,6 +40,7 @@ P_DP=${P_DP:-1}
 P_TP=$((16 / P_DP))
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
+P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-4096}
 apc_flag=--enable-prefix-caching
 if [[ $P_PREFIX_CACHE == 0 ]]; then
   apc_flag=--no-enable-prefix-caching
