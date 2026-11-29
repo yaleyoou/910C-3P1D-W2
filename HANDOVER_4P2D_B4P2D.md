@@ -204,3 +204,18 @@ cat runs/B4P2D/agentx_r1_d7200_c128/perf/p1/detailed-report-window.md
    /home/miniconda3/bin/python3 tools/analyze_indexer_kv.py --role d
    /home/miniconda3/bin/python3 tools/analyze_indexer_kv.py --role d2
    ```
+
+### 3. 一键生成深度分析报告（P/D 排队、PD 主 KV 重复量、Store 淘汰与分时段趋势）
+
+```bash
+cd /home/c60040001/yxy/910C-3P1D-W2
+git fetch origin
+git checkout origin/main -- tools/analyze_run_deep.py
+sudo chown -R $(id -u):$(id -g) runs
+sudo chmod -R a+rX runs
+P=runs/B4P2D/agentx_r1_d7200_c128/perf/p1
+python3 tools/analyze_run_deep.py $P --out-dir $P/deep
+cat $P/deep/deep-analysis-window.md
+```
+
+*(同时生成 `$P/deep/deep-analysis-window.json` 与 `$P/deep/timeline-buckets.csv`；看含收尾全量可加 `--scope total`。)*

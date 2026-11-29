@@ -247,6 +247,29 @@ bash stop.sh
 
 ---
 
+## 步骤 10：跑完后一键深度数据分析（P/D 排队、PD 数据重复量、淘汰与分时段趋势）
+
+跑完后在控制机 `.27` 执行以下短命令（先修复容器 `root` 创建目录的当前用户权限，再运行 `tools/analyze_run_deep.py`）：
+
+```bash
+cd /home/c60040001/yxy/910C-3P1D-W2
+git fetch origin
+git checkout origin/main -- tools/analyze_run_deep.py
+sudo chown -R $(id -u):$(id -g) runs
+sudo chmod -R a+rX runs
+P=runs/B4P2D/agentx_r1_d7200_c128/perf/p1
+python3 tools/analyze_run_deep.py $P --out-dir $P/deep
+cat $P/deep/deep-analysis-window.md
+```
+
+- 产出文件位于 `$P/deep/`：
+  - `deep-analysis-window.md`（完整中文深度分析报告：双口径对比、P/D 排队与容量等待全分位、TTFT Little's Law 归因、8-DP 负载均衡、PD 主 KV 重复量、Store 溢出/淘汰与锯齿回落、双 D HBM/DRAM 效率、输入长度/分支/Thinking 拆解、每 15 分钟稳态趋势表、失败明细）
+  - `deep-analysis-window.json`（全结构化 JSON）
+  - `timeline-buckets.csv`（每 15 分钟分时段 CSV，可直接画图）
+- 可选参数：含收尾全量加 `--scope total`；自定义分桶粒度加 `--bucket-min 10`；省略 `$P` 默认自动分析最新一轮。
+
+---
+
 ## 附录：SGLang 侧共用同一份独立回放脚本
 
 可直接把仓库中的 `tools/replay_agentx.py` 发给 SGLang 侧（仅依赖 Python 标准库 + `aiohttp`，零 vLLM 依赖），对准 SGLang 统一入口执行：
