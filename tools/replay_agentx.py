@@ -834,7 +834,16 @@ async def run_replay(args: argparse.Namespace) -> None:
                                         gen_ids.extend(int(t) for t in tok_ids if int(t) >= 0)
                                     if text_piece:
                                         text_parts.append(text_piece)
-                                if text_piece or has_toks:
+                                # Under --strict-token-ids, anchor TTFT/ITL/streaming throughput
+                                # strictly on non-empty token_ids (eliminating UTF-8 partial-byte
+                                # empty-text TTFT drift and empty final-frame double-counting).
+                                # Always process token_ids BEFORE finish_reason (never mutually
+                                # exclusive) so both vLLM (last token + finish_reason in one frame)
+                                # and SGLang (separate empty finish_reason frame) work identically.
+                                is_tok_event = has_toks if (strict_token_ids and reuse_decoded) else (
+                                    has_toks or (bool(text_piece) and not gen_ids)
+                                )
+                                if is_tok_event:
                                     now = time.perf_counter()
                                     wall_now = time.time()
                                     n_tok = len(tok_ids) if has_toks else 1
@@ -860,7 +869,8 @@ async def run_replay(args: argparse.Namespace) -> None:
                                     last_tok = now
                                     prev_tok = now
                                     streamed_chunks += n_tok
-                                finish_reason = choice.get('finish_reason') or finish_reason
+                                if choice.get('finish_reason') is not None:
+                                    finish_reason = choice.get('finish_reason')
                         break
 
                 end_unix = time.time()
@@ -875,6 +885,12 @@ async def run_replay(args: argparse.Namespace) -> None:
                 token_id_source = 'none'
                 if reuse_decoded:
                     if gen_ids:
+                        if strict_token_ids and len(gen_ids) != target_out:
+                            raise RuntimeError(
+                                f'Decoded token_ids length mismatch under --strict-token-ids: '
+                                f'got {len(gen_ids)} != target_out {target_out} '
+                                f'(comp_toks={comp_toks}, finish_reason={finish_reason})'
+                            )
                         token_id_source = 'vllm_return_token_ids'
                     elif strict_token_ids and comp_toks > 0:
                         raise RuntimeError(
