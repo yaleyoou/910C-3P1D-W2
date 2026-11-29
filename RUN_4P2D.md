@@ -107,12 +107,31 @@ bash setup_nodes.sh
 ```bash
 bash sync_code.sh
 ```
-若 `.23` 尚未开启 `device-share`，在 `.27` 单独补开一次：
+
+`B4P2D` 配置了 `D_STORE=128 > 0`，**两台 D（`61.28.30.30` 和 `61.28.30.23`）都必须开启 `device-share`**（开之前先确认没有占用卡的容器，可先在 `.27` 跑 `bash stop.sh`）。分别登录 `.30` 和 `.23`：
+
 ```bash
-ssh -tt 61.28.30.23 'sudo bash -c "for c in {0..7}; do for i in 0 1; do printf y\\n | /usr/local/bin/npu-smi set -t device-share -i \$c -c \$i -d 1 >/dev/null; done; done; /usr/local/bin/npu-smi info -t device-share -i 0 -c 0"'
+ssh 61.28.30.30
+```
+```bash
+ssh 61.28.30.23
 ```
 
-*(开跑前如担心有旧容器残留，可先执行 `bash stop.sh` 清空全部 6 台)*
+在两台 D 上分别执行以下短命令（确认最后一行输出为 `true` / `Enabled`）：
+
+```bash
+sudo -i
+S=/usr/local/bin/npu-smi
+for c in {0..7}; do
+for i in 0 1; do
+echo y | $S set -t device-share -i $c -c $i -d 1
+done
+done
+$S info -t device-share -i 0 -c 0
+exit
+```
+
+*(开跑前如担心有旧容器残留，可先在 `.27` 执行 `bash stop.sh` 清空全部 6 台)*
 
 ---
 
