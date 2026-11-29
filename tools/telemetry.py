@@ -26,6 +26,10 @@ def required(text,name,label=None):
     if not v: raise ValueError(f'missing {name} {label}')
     return sum(v)
 
+def optional(text,name,label=None):
+    v=values(text,name,label)
+    return sum(v) if v else 0.0
+
 def scrape(role):
     with opener.open(endpoints[role],timeout=6) as response:
         data=response.read().decode()
@@ -41,26 +45,28 @@ def scrape(role):
         gauges['allocated']=required(data,'master_allocated_bytes')/2**30
         return gauges
     if role=='D':
+        # Under multi-DP (--data-parallel-size > 1), Prometheus multiprocess gauges may be
+        # absent at cold idle until the first scheduler step calls .set(); treat absent as 0.0.
         kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')
-        if not kv: raise ValueError('missing vllm:kv_cache_usage_perc on D')
         dp_run=values(data,'vllm:num_requests_running')
         dp_wait=values(data,'vllm:num_requests_waiting')
         dp_cap=values(data,'vllm:num_requests_waiting_by_reason','reason="capacity"')
-        return {'capacity':required(data,'vllm:num_requests_waiting_by_reason','reason="capacity"'),
-                'kv_usage':sum(kv)/len(kv),
-                'running':sum(dp_run),
-                'waiting':sum(dp_wait),
+        return {'capacity':sum(dp_cap) if dp_cap else 0.0,
+                'kv_usage':(sum(kv)/len(kv)) if kv else 0.0,
+                'running':sum(dp_run) if dp_run else 0.0,
+                'waiting':sum(dp_wait) if dp_wait else 0.0,
                 'dp_running':dp_run,
                 'dp_waiting':dp_wait,
                 'dp_capacity':dp_cap,
                 'dp_kv_usage':kv}
     res={key:required(data,'vllm:'+name) for key,name in {
-        'waiting':'num_requests_waiting','query':'prefix_cache_queries_total',
+        'query':'prefix_cache_queries_total',
         'local_hit':'prefix_cache_hits_total','ext_hit':'external_prefix_cache_hits_total'}.items()}
     p_run=values(data,'vllm:num_requests_running')
     p_wait=values(data,'vllm:num_requests_waiting')
     p_kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')
-    res['running']=sum(p_run)
+    res['waiting']=sum(p_wait) if p_wait else 0.0
+    res['running']=sum(p_run) if p_run else 0.0
     res['kv_usage']=(sum(p_kv)/len(p_kv)) if p_kv else 0.0
     res['dp_running']=p_run
     res['dp_waiting']=p_wait
