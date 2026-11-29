@@ -60,8 +60,8 @@ def lookup_case_quota(case_name: str):
     if not p.is_file():
         return None, None, None
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+        line = line.split("#", 1)[0].strip()
+        if not line:
             continue
         parts = line.split()
         if parts[0] == case_name and len(parts) >= 3:

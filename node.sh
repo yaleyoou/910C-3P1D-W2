@@ -77,12 +77,14 @@ P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-4096}
 P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
 if [[ -n ${3:-} ]]; then
   read -r D_STORE SPARSE CASE_P_STORE CASE_P_BATCHED_TOKENS CASE_P_PREFIX_CACHE < <(
-    awk -v g="$3" '$1 !~ /^#/ && $1 != "case" && $1==g{print $2,$3,$4,$5,$6; exit}' cases.tsv
-  )
+    awk -v g="$3" '{sub(/#.*/, "")} $1 != "" && $1 != "case" && $1==g{print $2,$3,$4,$5,$6; exit}' cases.tsv
+  ) || true
   [[ -n ${D_STORE:-} && -n ${SPARSE:-} ]] || { echo "Unknown case '$3' in cases.tsv" >&2; exit 1; }
   P_STORE=${CASE_P_STORE:-$P_STORE}
   P_MAX_NUM_BATCHED_TOKENS=${CASE_P_BATCHED_TOKENS:-$P_MAX_NUM_BATCHED_TOKENS}
   P_PREFIX_CACHE=${CASE_P_PREFIX_CACHE:-$P_PREFIX_CACHE}
+  [[ $D_STORE =~ ^[0-9]+$ ]] || { echo "$ROLE: D_store_GiB=$D_STORE must be a non-negative integer" >&2; exit 1; }
+  [[ $SPARSE =~ ^[0-9]+$ ]] || { echo "$ROLE: D_sparse_GiB=$SPARSE must be a positive integer" >&2; exit 1; }
   ((SPARSE > 0 && SPARSE <= max_sparse)) || { echo "$ROLE: D_sparse_GiB=$SPARSE must be in 1..$max_sparse (DP=$D_DP TP=$D_TP 4 TiB MemFabric limit)" >&2; exit 1; }
   if [[ $ROLE == d || $ROLE == d2 ]] && ((D_STORE > 0)); then
     if /usr/local/bin/npu-smi info -t device-share -i 0 -c 0 2>/dev/null | grep -qi 'false'; then
@@ -91,6 +93,8 @@ if [[ -n ${3:-} ]]; then
     fi
   fi
 fi
+[[ ${P_STORE:-} =~ ^[0-9]+$ ]] && ((P_STORE > 0)) || { echo "P_STORE=${P_STORE:-} must be a positive integer" >&2; exit 1; }
+[[ $P_MAX_NUM_BATCHED_TOKENS =~ ^[0-9]+$ ]] && ((P_MAX_NUM_BATCHED_TOKENS >= 16)) || { echo "P_MAX_NUM_BATCHED_TOKENS=$P_MAX_NUM_BATCHED_TOKENS must be an integer >= 16" >&2; exit 1; }
 case $P_PREFIX_CACHE in 0|1) ;; *) echo "P_PREFIX_CACHE=$P_PREFIX_CACHE must be 0 or 1" >&2; exit 1 ;; esac
 if [[ $ROLE == d || $ROLE == d2 ]]; then
   echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16 indexer=$INDEXER_KV_DTYPE)"

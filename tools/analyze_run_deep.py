@@ -1098,7 +1098,7 @@ def render_markdown(d: dict) -> str:
         f"# 深度压测分析报告：{d['case']}（{d['topology']}）",
         "",
         f"- **运行目录**：`{d['run_path']}`",
-        f"- **分析口径**：`{d['scope']}`（窗口 `{t['window_s']:.1f}s` / 配置 `{t['configured_duration_s']}s`）| **并发根树**：`c={t['concurrency_roots']}` | **P 本地 HBM APC**：`{'ON' if g.get('p_prefix_cache', 1) else 'OFF'}` | **Indexer K 精度**：`{g.get('indexer_kv_dtype', 'bf16')}`",
+        f"- **分析口径**：`{d['scope']}`（窗口 `{t['window_s']:.1f}s` / 配置 `{t['configured_duration_s']}s`）| **并发根树**：`c={t['concurrency_roots']}` | **P 本地 HBM APC**：`{'ON' if g.get('p_prefix_cache', 1) else 'OFF'}` | **P Chunked Prefill**：`{g.get('p_max_num_batched_tokens', 4096)}` | **Indexer K 精度**：`{g.get('indexer_kv_dtype', 'bf16')}`",
         f"- **对称双池配额**：Mooncake Store `P {q['p_store_total_gib']} + D {q['d_store_total_gib']} = {q['store_total_gib']} GiB` | D HiSparse 主 KV `{q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`** | D 总物理并发槽 `{q['d_total_slots']}`",
         "",
         "---",

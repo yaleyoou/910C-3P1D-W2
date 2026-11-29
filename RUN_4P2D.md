@@ -21,9 +21,12 @@
 两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
 组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
 
-在 P1 更新代码和 `cases.tsv` 后同步并运行。
+在 P1 拉取最新代码和 `cases.tsv`，同步到全部 6 台节点后运行 120s 冒烟（启动前确认双 D 宿主机可用内存 `>= 1 TiB`，冒烟启动后查看 `bash logs.sh p1` 确认 P 端 `Available KV cache memory` 仍高于单条 256k 所需 `~22.7 GiB`）：
 
 ```bash
+cd /home/c60040001/yxy/910C-3P1D-W2
+git fetch origin
+git checkout origin/main -- agentx.sh bench.sh case.sh cases.tsv logs.sh node.sh services/ setup_nodes.sh stop.sh sync_code.sh tools/ watch.sh RUN_4P2D.md
 bash sync_code.sh
 AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D_3T smoke3t 120 32
 ```
