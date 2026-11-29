@@ -80,6 +80,33 @@ def check_http(url: str) -> str:
         return "DOWN"
 
 
+def fetch_live_ext_prefix(ip: str):
+    """Scrape live external_prefix_cache_{queries,hits}_total from a P node (used when P_PREFIX_CACHE=0)."""
+    try:
+        with opener.open(f"http://{ip}:8100/metrics", timeout=2) as r:
+            text = r.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    eq = eh = 0.0
+    found = False
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        head = line.split("{", 1)[0].split(" ", 1)[0]
+        if head == "vllm:external_prefix_cache_queries_total":
+            try:
+                eq += float(line.rsplit(" ", 1)[-1])
+                found = True
+            except ValueError:
+                pass
+        elif head == "vllm:external_prefix_cache_hits_total":
+            try:
+                eh += float(line.rsplit(" ", 1)[-1])
+            except ValueError:
+                pass
+    return (eq, eh) if found else None
+
+
 def fmt_dur(sec: float) -> str:
     sec = int(max(0, sec))
     m, s = divmod(sec, 60)
@@ -259,10 +286,13 @@ def render(args, dlog_cache: dict) -> str:
 
     checks = []
     d_status = "DOWN"
+    p_status = {}
     for k in ("P1", "P2", "P3", "P4"):
         ip = env.get(k, "")
         if ip:
-            checks.append(f"{k}({ip}):{check_http(f'http://{ip}:8100/health')}")
+            st = check_http(f"http://{ip}:8100/health")
+            p_status[k] = st
+            checks.append(f"{k}({ip}):{st}")
     d1_ip = env.get("D") or env.get("D1") or ""
     d2_ip = env.get("D2") or ""
     if d1_ip:
@@ -325,10 +355,10 @@ def render(args, dlog_cache: dict) -> str:
     ev_ax = os.path.join(d, "agentx-client", "events.jsonl")
     ev = ev_w2 if os.path.exists(ev_w2) else (ev_ax if os.path.exists(ev_ax) else None)
     t0 = None
+    in_tok = out_tok = sent_in_tok = inflight = 0
     recent_errors = []
     if ev:
         sent = done = err = cancelled = 0
-        in_tok = out_tok = 0
         reused_turns = reused_tok = captured_tok = 0
         tok_src_counts = {}
         cur_inflight = peak_inflight = 0
@@ -347,6 +377,7 @@ def render(args, dlog_cache: dict) -> str:
                 e = r.get("event")
                 if e == "send":
                     sent += 1
+                    sent_in_tok += int(r.get("expected_prompt_tokens") or 0)
                     cur_inflight += 1
                     if cur_inflight > peak_inflight:
                         peak_inflight = cur_inflight
@@ -545,21 +576,57 @@ def render(args, dlog_cache: dict) -> str:
                     lines.append(f"{lbl}: " + " ".join(dp_items))
 
             # Prefix hit breakdown (Total = Local HBM + Mooncake External, plus per-P)
-            q_tot = sum(m[p]["query"] - first[p]["query"] for p in ps if p in first)
-            lh_tot = sum(m[p]["local_hit"] - first[p]["local_hit"] for p in ps if p in first)
-            eh_tot = sum(m[p]["ext_hit"] - first[p]["ext_hit"] for p in ps if p in first)
-            if q_tot > 0:
+            q_local_tot = sum(max(0.0, m[p]["query"] - first[p]["query"]) for p in ps if p in first)
+            q_ext_tot = sum(max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0)) for p in ps if p in first)
+            lh_tot = sum(max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) for p in ps if p in first)
+            eh_tot = sum(max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"]) for p in ps if p in first)
+            if q_local_tot > 0 or q_ext_tot > 0:
                 per_p_hit = []
+                q_tot = 0.0
                 for p in ps:
                     if p in first:
-                        qp = m[p]["query"] - first[p]["query"]
-                        hp = (m[p]["local_hit"] - first[p]["local_hit"]) + (m[p]["ext_hit"] - first[p]["ext_hit"])
-                        per_p_hit.append(f"{p}={100.0 * hp / qp:.1f}%" if qp > 0 else f"{p}=-")
+                        ql = max(0.0, m[p]["query"] - first[p]["query"])
+                        qe = max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0))
+                        qp = ql if ql > 0 else qe
+                        q_tot += qp
+                        hp = max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) + max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"])
+                        per_p_hit.append(f"{p}={min(100.0, 100.0 * hp / qp):.1f}%" if qp > 0 else f"{p}=-")
                 lines.append(
-                    f"前缀命中: P合计 {100.0 * (lh_tot + eh_tot) / q_tot:.1f}% = "
-                    f"本地HBM {100.0 * lh_tot / q_tot:.1f}% + Mooncake外部 {100.0 * eh_tot / q_tot:.1f}%  "
+                    f"前缀命中: P合计 {min(100.0, 100.0 * (lh_tot + eh_tot) / q_tot):.1f}% = "
+                    f"本地HBM {min(100.0, 100.0 * lh_tot / q_tot):.1f}% + Mooncake外部 {min(100.0, 100.0 * eh_tot / q_tot):.1f}%  "
                     f"({' '.join(per_p_hit)})"
                 )
+            elif eh_tot > 0:
+                # P_PREFIX_CACHE=0 and telemetry lacked external_prefix_cache_queries_total:
+                # prefer live /metrics scrape on active P nodes; fallback to client prompt tokens.
+                live_q = live_h = 0.0
+                live_per_p = []
+                live_ok = (not args.run_dir or inflight > 0) and all(p_status.get(p) == "200" for p in ps)
+                if live_ok:
+                    for p in ps:
+                        got = fetch_live_ext_prefix(env.get(p, ""))
+                        if got is None or got[0] <= 0:
+                            live_ok = False
+                            break
+                        live_q += got[0]
+                        live_h += got[1]
+                        live_per_p.append(f"{p}={min(100.0, 100.0 * got[1] / got[0]):.1f}%")
+                if live_ok and live_q > 0:
+                    pct = min(100.0, 100.0 * live_h / live_q)
+                    lines.append(
+                        f"前缀命中: P合计 {pct:.1f}% = 本地HBM 0.0% + Mooncake外部 {pct:.1f}%  "
+                        f"({' '.join(live_per_p)})"
+                    )
+                else:
+                    denom = max(eh_tot, float(sent_in_tok or in_tok))
+                    if denom > 0:
+                        pct = min(100.0, 100.0 * eh_tot / denom)
+                        lines.append(
+                            f"前缀命中: P合计 {pct:.1f}% = 本地HBM 0.0% + Mooncake外部 {pct:.1f}%  "
+                            f"(ext_hit={fmt_num(eh_tot)} tok, 按输入token折算)"
+                        )
+                    else:
+                        lines.append(f"前缀命中: Mooncake外部命中 {fmt_num(eh_tot)} tok (P_PREFIX_CACHE=0)")
             else:
                 lines.append("前缀命中: P合计 -")
 

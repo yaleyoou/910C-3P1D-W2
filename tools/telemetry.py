@@ -61,6 +61,11 @@ def scrape(role):
         ev = eviction_metrics(data)
         if ev:
             gauges['eviction'] = ev
+        m_hits = optional(data, 'mem_cache_hit_nums_')
+        m_bytes = optional(data, 'mem_cache_hit_bytes_total')
+        if m_hits > 0 or m_bytes > 0:
+            gauges['mem_cache_hit_nums'] = m_hits
+            gauges['mem_cache_hit_gib'] = m_bytes / 2**30
         return gauges
     if role in d_roles:
         # Under multi-DP (--data-parallel-size > 1), Prometheus multiprocess gauges may be
@@ -80,6 +85,7 @@ def scrape(role):
     res={key:required(data,'vllm:'+name) for key,name in {
         'query':'prefix_cache_queries_total',
         'local_hit':'prefix_cache_hits_total','ext_hit':'external_prefix_cache_hits_total'}.items()}
+    res['ext_query']=optional(data,'vllm:external_prefix_cache_queries_total')
     p_run=values(data,'vllm:num_requests_running')
     p_wait=values(data,'vllm:num_requests_waiting')
     p_kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')
