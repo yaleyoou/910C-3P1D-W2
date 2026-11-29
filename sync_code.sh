@@ -34,7 +34,7 @@ for ((i=0; i<${#hosts[@]}; i++)); do
   else
     echo "  $role ($host): syncing scripts & config..."
     ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" "mkdir -p $(printf '%q' "$base")"
-    tar -cf - "${items[@]}" | ssh -o BatchMode=yes "$host" "tar -xf - -C $(printf '%q' "$base")"
+    tar --exclude='__pycache__' --exclude='*.pyc' -cf - "${items[@]}" | ssh -o BatchMode=yes "$host" "tar -xf - -C $(printf '%q' "$base")"
   fi
 done
 echo "Code & config sync complete across all active nodes."
