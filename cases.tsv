@@ -10,3 +10,6 @@ EJ1	64	256
 DP4_128	0	128
 # 4P2D 对标 640 GiB/机（总 3,840 GiB）：4P×640G Store + 2D×(128G Store + 128G×4DP HiSparse)
 B4P2D	128	128	640
+# B4P2D_3T：4P×384 GiB Store + 2D×(4DP×192 GiB HiSparse)，共 3072 GiB。
+# 可选尾列依次为 P_store_GiB、P_max_num_batched_tokens、P_prefix_cache。
+B4P2D_3T	0	192	384	8192	1

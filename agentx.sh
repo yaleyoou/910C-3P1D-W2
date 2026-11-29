@@ -162,7 +162,7 @@ if [[ ${AGENTX_REUSE_DECODED:-0} == 1 ]]; then
   think_note=", thinking=closed-loop(${AGENTX_REUSE_POLICY:-preserve}, out_scale=${AGENTX_OUT_SCALE:-1.0}, out_min=${AGENTX_OUT_MIN:-0}, out_max=${AGENTX_OUT_MAX:-0}, extra_think=${AGENTX_EXTRA_THINK_TOKENS:-0}, max_seq=${AGENTX_MAX_SEQ_TOKENS:-256000}, strict_ids=${AGENTX_STRICT_TOKEN_IDS:-0})"
 fi
 for group in "${groups[@]}"; do
-  echo "=== Starting AgentX group $group (tag=$run_tag, topology=${p_cnt}P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+${d_cnt}D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, p_apc=${P_PREFIX_CACHE:-1}, duration=${duration}s, c=${concurrency}${think_note}) ==="
+  echo "=== Starting AgentX group $group (tag=$run_tag, topology=${p_cnt}P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+${d_cnt}D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, duration=${duration}s, c=${concurrency}${think_note}) ==="
   for ((i=0; i<n_nodes; i++)); do
     on "$i" test -s "$base/node.sh"
     on "$i" test -s "$base/cluster.env"
