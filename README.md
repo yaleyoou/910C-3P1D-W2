@@ -487,13 +487,17 @@ echo -n "D $D:8200 -> "; curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' 
 echo -n "Proxy $P1:8300 -> "; curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' "http://$P1:8300/healthcheck"
 ```
 
-2. **一键实时进度看板（推荐，每 5 秒刷新，同时兼容 W2 985 条与 AgentX 3600s）**：
+2. **一键实时进度看板（推荐，每 5 秒刷新，同时兼容 W2 与 AgentX）**：
 
 ```bash
 sudo bash watch.sh
+# 若需交互输一次 D 节点 sudo 密码以缓存精确 HBM Indexer K 上限与瓶颈判定：
+sudo bash watch.sh --fetch-dlog
+# 只拍一次快照（不清屏）：
+sudo bash watch.sh --once
 ```
 
-会实时显示各节点 HTTP 健康状态（`200` / `DOWN`）、当前组别与阶段（`cal` / `perf` / `blocks`）、W2 完成数/百分比/ETA（或 AgentX 已完成数与时长）、实时输出 `tok/s`、TTFT 均值/P95、TPOT 均值、P/D 队列等待、P 实时前缀命中率、D 逻辑 KV 使用率及 P/D Store 已用容量（按 `Ctrl+C` 退出，不影响测试）。
+会实时显示各节点 HTTP 健康状态（`200` / `DOWN`）、拓扑与阶段、已完成/在途(峰)/失败数、全量及近 60s 稳态吞吐（输出/输入 `tok/s`、`req/s`、均长）、**TTFT / TPOT / E2E 完整分位数（均值 / P50 / P90 / P95 / P99）**、P/D 瞬时与均值 Running Batch、P/D 排队、**D 各 DP（DP0–DP3）负载均衡**、**P 本地 HBM vs Mooncake 外部命中率拆解**、P/D Store 分节点占用、**D 端 DRAM 主 KV 与 HBM Indexer K 占用及占比**，以及最新失败原因摘要（按 `Ctrl+C` 退出，不影响测试）。
 
 3. **单独追踪引擎日志、Proxy 日志与 Mooncake Store 指标**：
 
