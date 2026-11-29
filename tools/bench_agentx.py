@@ -22,14 +22,20 @@ allow_warm = os.environ.get('AGENTX_ALLOW_WARM', '0') == '1'
 reuse_decoded = os.environ.get('AGENTX_REUSE_DECODED', '0') == '1'
 reuse_policy = os.environ.get('AGENTX_REUSE_POLICY', 'preserve')
 out_scale = float(os.environ.get('AGENTX_OUT_SCALE', '1.0'))
+out_min = int(os.environ.get('AGENTX_OUT_MIN', '0'))
+out_max = int(os.environ.get('AGENTX_OUT_MAX', '0'))
 extra_think_tokens = int(os.environ.get('AGENTX_EXTRA_THINK_TOKENS', '0'))
+max_seq_tokens = int(os.environ.get('AGENTX_MAX_SEQ_TOKENS', '256000'))
+strict_token_ids = os.environ.get('AGENTX_STRICT_TOKEN_IDS', '0') == '1'
+snapshot_secs = os.environ.get('AGENTX_SNAPSHOT_SECS', '')
 tokenizer_path = os.environ.get('AGENTX_TOKENIZER', '/models/glm-q')
 
 assert os.environ['ROLE'] == 'p1'
 assert Path(trace_rel).is_file(), f'Trace file not found inside container: {trace_rel}'
 
-active_p = [r for r in ('P1', 'P2', 'P3') if os.environ.get(r)]
-active_roles = active_p + ['D']
+active_p = [r for r in ('P1', 'P2', 'P3', 'P4') if os.environ.get(r)]
+active_d = [r for r in ('D', 'D2') if os.environ.get(r)]
+active_roles = active_p + active_d
 
 # Wait up to 300s for active nodes' Mooncake Store segments (including delayed store_d) to register
 deadline = time.time() + 300
@@ -39,7 +45,7 @@ while time.time() < deadline:
         m = scrape('master')
         ok = True
         for role in active_roles:
-            exp = int(os.environ['D_STORE' if role == 'D' else 'P_STORE'])
+            exp = int(os.environ['D_STORE' if role in active_d else 'P_STORE'])
             got = m[role + '_segment_total_capacity_bytes']
             if abs(got - exp) >= 1e-6:
                 ok = False
@@ -57,11 +63,13 @@ else:
     'case': os.environ['CASE'],
     'ps': int(os.environ['P_STORE']),
     'p_count': len(active_p),
+    'd_count': len(active_d),
     'ds': int(os.environ['D_STORE']),
     'sparse': int(os.environ['SPARSE']),
     'p_dp': int(os.environ.get('P_DP', '1')),
     'd_dp': int(os.environ.get('D_DP', '1')),
     'indexer_kv_dtype': os.environ.get('INDEXER_KV_DTYPE', 'bf16'),
+    'p_prefix_cache': int(os.environ.get('P_PREFIX_CACHE', '1')),
     'hosts': [os.environ[k] for k in active_roles],
     'duration_s': float(duration),
     'concurrency': int(concurrency),
@@ -69,12 +77,17 @@ else:
     'reuse_decoded_tokens': reuse_decoded,
     'reuse_policy': reuse_policy if reuse_decoded else 'off',
     'out_scale': out_scale,
+    'out_min': out_min,
+    'out_max': out_max,
     'extra_think_tokens': extra_think_tokens,
+    'max_seq_tokens': max_seq_tokens,
+    'strict_token_ids': strict_token_ids,
+    'snapshot_secs': snapshot_secs,
 }))
 
 before = sample()
 if not allow_warm:
-    assert before['master']['allocated'] == 0, 'Restart all four containers for cold Store (or set AGENTX_ALLOW_WARM=1)'
+    assert before['master']['allocated'] == 0, 'Restart all containers for cold Store (or set AGENTX_ALLOW_WARM=1)'
 assert not (p / 'before.json').exists(), 'Run directory already used'
 (p / 'before.json').write_text(json.dumps(before))
 
@@ -97,10 +110,20 @@ try:
             '--reuse-policy', reuse_policy,
             '--tokenizer', tokenizer_path,
         ])
+    if strict_token_ids:
+        cmd.append('--strict-token-ids')
     if abs(out_scale - 1.0) > 1e-9:
         cmd.extend(['--out-scale', str(out_scale)])
+    if out_min > 0:
+        cmd.extend(['--out-min', str(out_min)])
+    if out_max > 0:
+        cmd.extend(['--out-max', str(out_max)])
     if extra_think_tokens > 0:
         cmd.extend(['--extra-think-tokens', str(extra_think_tokens)])
+    if max_seq_tokens > 0:
+        cmd.extend(['--max-seq-tokens', str(max_seq_tokens)])
+    if snapshot_secs:
+        cmd.extend(['--snapshot-secs', snapshot_secs])
     subprocess.run(cmd, check=True)
     time.sleep(8)
     (p / 'after.json').write_text(json.dumps(sample()))

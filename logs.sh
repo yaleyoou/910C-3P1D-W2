@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Tail the latest log file for any role/service from P1 (handles sudo and remote SSH cleanly).
-# Usage: bash logs.sh [p1|p2|p3|d|proxy|master|store-d] [tail_lines]
+# Usage: bash logs.sh [p1|p2|p3|p4|d|d1|d2|proxy|master|store-d|store-d1|store-d2] [tail_lines]
 set -euo pipefail
 cd "$(dirname "$0")"; base=$PWD
 source cluster.env
+D=${D:-${D1:-}}
+SSH_D=${SSH_D:-${SSH_D1:-}}
 
 target=${1:-d}
 lines=${2:-50}
@@ -20,15 +22,18 @@ remote_tail() {
 }
 
 case $target in
-  p1)      local_tail p1 p.log ;;
-  proxy)   local_tail p1 proxy.log ;;
-  master)  local_tail p1 master.log ;;
-  p2)      remote_tail "${SSH_P2:-${P2:-}}" p2 p.log ;;
-  p3)      remote_tail "${SSH_P3:-${P3:-}}" p3 p.log ;;
-  d)       remote_tail "${SSH_D:-${D:-}}" d d.log ;;
-  store-d) remote_tail "${SSH_D:-${D:-}}" d store-d.log ;;
+  p1)       local_tail p1 p.log ;;
+  proxy)    local_tail p1 proxy.log ;;
+  master)   local_tail p1 master.log ;;
+  p2)       remote_tail "${SSH_P2:-${P2:-}}" p2 p.log ;;
+  p3)       remote_tail "${SSH_P3:-${P3:-}}" p3 p.log ;;
+  p4)       remote_tail "${SSH_P4:-${P4:-}}" p4 p.log ;;
+  d|d1)     remote_tail "${SSH_D:-${D:-}}" d d.log ;;
+  d2)       remote_tail "${SSH_D2:-${D2:-}}" d2 d.log ;;
+  store-d|store-d1) remote_tail "${SSH_D:-${D:-}}" d store-d.log ;;
+  store-d2) remote_tail "${SSH_D2:-${D2:-}}" d2 store-d.log ;;
   *)
-    echo "Usage: bash logs.sh [p1|p2|p3|d|proxy|master|store-d] [lines]" >&2
+    echo "Usage: bash logs.sh [p1|p2|p3|p4|d|d1|d2|proxy|master|store-d|store-d1|store-d2] [lines]" >&2
     exit 2
     ;;
 esac

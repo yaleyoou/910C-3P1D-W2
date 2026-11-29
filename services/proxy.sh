@@ -9,14 +9,18 @@ mkdir -p /run-data/logs
 exec > /run-data/logs/proxy.log 2>&1
 
 p_hosts=(); p_ports=()
-for h in "${P1:-}" "${P2:-}" "${P3:-}"; do
+for h in "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}"; do
   if [[ -n $h ]]; then p_hosts+=("$h"); p_ports+=(8100); fi
+done
+d_hosts=(); d_ports=()
+for h in "${D:-${D1:-}}" "${D2:-}"; do
+  if [[ -n $h ]]; then d_hosts+=("$h"); d_ports+=(8200); fi
 done
 exec python3 /deploy/tools/proxy_reliable.py \
     --host "$NODE_IP" \
     --port 8300 \
     --prefiller-hosts "${p_hosts[@]}" \
     --prefiller-ports "${p_ports[@]}" \
-    --decoder-hosts "$D" \
-    --decoder-ports 8200 \
+    --decoder-hosts "${d_hosts[@]}" \
+    --decoder-ports "${d_ports[@]}" \
     --max-retries 1

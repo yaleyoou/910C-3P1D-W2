@@ -34,11 +34,16 @@ def load_cluster_env(repo: Path) -> dict[str, str]:
     return env
 
 
-def read_remote_latest_dlog(repo: Path, env: dict[str, str], run_filter: str | None = None) -> tuple[str, str]:
-    d_host = env.get("SSH_D") or env.get("D")
+def read_remote_latest_dlog(repo: Path, env: dict[str, str], run_filter: str | None = None, d_role: str = "d") -> tuple[str, str]:
+    if d_role == "d2":
+        d_host = env.get("SSH_D2") or env.get("D2")
+        sub = "d2/logs/d.log"
+    else:
+        d_host = env.get("SSH_D") or env.get("SSH_D1") or env.get("D") or env.get("D1")
+        sub = "d/logs/d.log"
     if not d_host:
-        raise SystemExit("cluster.env missing D / SSH_D, please pass a local d.log path.")
-    pattern = f"{repo}/runs/{run_filter}/d/logs/d.log" if run_filter else f"{repo}/runs/*/*/*/d/logs/d.log"
+        raise SystemExit(f"cluster.env missing {d_role.upper()} host, please pass a local d.log path.")
+    pattern = f"{repo}/runs/{run_filter}/{sub}" if run_filter else f"{repo}/runs/*/*/*/{sub}"
     inner = (
         f'f=$(ls -t {pattern} 2>/dev/null | head -1); '
         f'[[ -f "$f" ]] || {{ echo "NOT_FOUND: {pattern}" >&2; exit 1; }}; '
@@ -341,6 +346,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Calculate GLM-5.2 Indexer K size and required Main KV DRAM from d.log")
     parser.add_argument("log", nargs="?", help="Path to local d.log (omit to auto-fetch latest from D node via cluster.env)")
     parser.add_argument("--run", help="Optional filter like F1/r6/perf when auto-fetching from D node")
+    parser.add_argument("--role", choices=["d", "d1", "d2"], default="d", help="Which D node to inspect when auto-fetching (default: d)")
     parser.add_argument("--config", type=Path, help="Path to GLM-5.2 config.json")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     args = parser.parse_args()
@@ -362,7 +368,7 @@ def main() -> None:
         text = p.read_text(encoding="utf-8", errors="ignore")
         src = str(p)
     else:
-        src, text = read_remote_latest_dlog(repo, env, args.run)
+        src, text = read_remote_latest_dlog(repo, env, args.run, d_role=("d2" if args.role == "d2" else "d"))
 
     res = analyze_text(text, model)
     if args.json:

@@ -8,9 +8,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-roles = [s for s in ('P1', 'P2', 'P3', 'D') if os.environ.get(s)]
+p_roles = [s for s in ('P1', 'P2', 'P3', 'P4') if os.environ.get(s)]
+d_roles = [s for s in ('D', 'D2') if os.environ.get(s)]
+roles = p_roles + d_roles
 ip = {s: os.environ[s] for s in roles}
-endpoints = {s: f'http://{ip[s]}:{8200 if s == "D" else 8100}/metrics' for s in roles}
+endpoints = {s: f'http://{ip[s]}:{8200 if s in d_roles else 8100}/metrics' for s in roles}
 endpoints['master'] = f'http://{ip["P1"]}:50089/metrics'
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -30,6 +32,19 @@ def optional(text,name,label=None):
     v=values(text,name,label)
     return sum(v) if v else 0.0
 
+def eviction_metrics(text):
+    out={}
+    for line in text.splitlines():
+        if not line or line.startswith('#'): continue
+        head = line.split('{',1)[0].split(' ',1)[0]
+        if 'evict' not in head.lower(): continue
+        try:
+            val = float(line.rsplit(' ',1)[-1])
+        except ValueError:
+            continue
+        out[head] = out.get(head, 0.0) + val
+    return out
+
 def scrape(role):
     with opener.open(endpoints[role],timeout=6) as response:
         data=response.read().decode()
@@ -38,13 +53,16 @@ def scrape(role):
         for name in ('segment_allocated_bytes','segment_total_capacity_bytes'):
             for seat,addr in ip.items():
                 numbers=values(data,name,'segment="'+addr+':')
-                expected=int(os.environ['D_STORE' if seat=='D' else 'P_STORE'])
+                expected=int(os.environ['D_STORE' if seat in d_roles else 'P_STORE'])
                 if not numbers and expected: raise ValueError(f'missing {name} at {seat}')
                 gauges[seat+'_'+name]=sum(numbers)/2**30
         gauges['registered']=required(data,'master_total_capacity_bytes')/2**30
         gauges['allocated']=required(data,'master_allocated_bytes')/2**30
+        ev = eviction_metrics(data)
+        if ev:
+            gauges['eviction'] = ev
         return gauges
-    if role=='D':
+    if role in d_roles:
         # Under multi-DP (--data-parallel-size > 1), Prometheus multiprocess gauges may be
         # absent at cold idle until the first scheduler step calls .set(); treat absent as 0.0.
         kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')

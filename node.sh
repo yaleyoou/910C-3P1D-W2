@@ -20,19 +20,27 @@ if [[ $action == down ]]; then
   exit
 fi
 [[ $action == up || $action == check ]]
-ROLE=${2:?p1|p2|p3|d}
-case $ROLE in p1) NODE_IP=${P1:-}; model_override=MODEL_DIR_P1 ;;
+ROLE=${2:?p1|p2|p3|p4|d|d1|d2}
+D=${D:-${D1:-}}
+MODEL_DIR_D=${MODEL_DIR_D:-${MODEL_DIR_D1:-}}
+[[ $ROLE != d1 ]] || ROLE=d
+case $ROLE in
+  p1) NODE_IP=${P1:-}; model_override=MODEL_DIR_P1 ;;
   p2) NODE_IP=${P2:-}; model_override=MODEL_DIR_P2 ;;
   p3) NODE_IP=${P3:-}; model_override=MODEL_DIR_P3 ;;
-  d) NODE_IP=${D:-}; model_override=MODEL_DIR_D ;; *) exit 2 ;; esac
+  p4) NODE_IP=${P4:-}; model_override=MODEL_DIR_P4 ;;
+  d)  NODE_IP=${D:-};  model_override=MODEL_DIR_D ;;
+  d2) NODE_IP=${D2:-}; model_override=MODEL_DIR_D2 ;;
+  *) exit 2 ;;
+esac
 [[ -n $NODE_IP ]] || { echo "$ROLE: IP is empty in cluster.env" >&2; exit 2; }
 python3 tools/verify_runtime.py
-python3 - "${P1:-}" "${P2:-}" "${P3:-}" "${D:-}" <<'PYIP'
+python3 - "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}" "${D:-}" "${D2:-}" <<'PYIP'
 import ipaddress, sys
-p1, p2, p3, d = sys.argv[1:5]
+p1, p2, p3, p4, d, d2 = sys.argv[1:7]
 if not p1 or not d:
-    sys.exit("cluster.env: P1 and D must be non-empty IPv4 addresses")
-raw = [s for s in (p1, p2, p3, d) if s]
+    sys.exit("cluster.env: P1 and D (or D1) must be non-empty IPv4 addresses")
+raw = [s for s in (p1, p2, p3, p4, d, d2) if s]
 ips = [ipaddress.IPv4Address(s) for s in raw]
 if len(set(ips)) != len(ips) or any(ip.is_loopback or ip.is_unspecified or ip.is_multicast for ip in ips):
     sys.exit("cluster.env: configured P/D hosts must be distinct host IPv4 addresses")
@@ -70,17 +78,19 @@ if [[ -n ${3:-} ]]; then
   [[ -n ${D_STORE:-} && -n ${SPARSE:-} ]] || { echo "Unknown case '$3' in cases.tsv" >&2; exit 1; }
   if [[ -n ${CASE_P_STORE:-} ]]; then P_STORE=$CASE_P_STORE; fi
   ((SPARSE > 0 && SPARSE <= max_sparse)) || { echo "$ROLE: D_sparse_GiB=$SPARSE must be in 1..$max_sparse (DP=$D_DP TP=$D_TP 4 TiB MemFabric limit)" >&2; exit 1; }
-  if [[ $ROLE == d ]] && ((D_STORE > 0)); then
+  if [[ $ROLE == d || $ROLE == d2 ]] && ((D_STORE > 0)); then
     if /usr/local/bin/npu-smi info -t device-share -i 0 -c 0 2>/dev/null | grep -qi 'false'; then
-      echo "d: NPU device-share is disabled (required when D_STORE=$D_STORE > 0); see README section 1" >&2
+      echo "$ROLE: NPU device-share is disabled (required when D_STORE=$D_STORE > 0); see README section 1" >&2
       exit 1
     fi
   fi
 fi
-if [[ $ROLE == d ]]; then
+P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
+case $P_PREFIX_CACHE in 0|1) ;; *) echo "cluster.env: P_PREFIX_CACHE=$P_PREFIX_CACHE must be 0 or 1" >&2; exit 1 ;; esac
+if [[ $ROLE == d || $ROLE == d2 ]]; then
   echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16 indexer=$INDEXER_KV_DTYPE)"
 else
-  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 indexer=$INDEXER_KV_DTYPE)"
+  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 indexer=$INDEXER_KV_DTYPE p_apc=$P_PREFIX_CACHE)"
 fi
 [[ $action != check ]] || exit 0
 CASE=${3:?F1}; PHASE=${4:?cal|perf|blocks}; TRIAL=${5:?r1}
@@ -91,8 +101,8 @@ mkdir -p "$(dirname "$output")"; mkdir "$output"; mkdir "$output/logs"
 chmod a+rX "$PWD/runs" "$PWD/runs/$CASE" "$PWD/runs/$CASE/$TRIAL" "$PWD/runs/$CASE/$TRIAL/$PHASE" "$output" "$output/logs" 2>/dev/null || true
 cp cluster.env cases.tsv "$output/"
 D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-16}
-export P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE
-args=(); for var in P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE; do args+=(-e "$var"); done
+export P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE
+args=(); for var in P1 P2 P3 P4 D D2 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE P_PREFIX_CACHE; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
   -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \
@@ -102,7 +112,7 @@ inside() { docker exec -d "$NAME" bash "/deploy/services/$1.sh"; }
 if [[ $ROLE == p1 ]]; then inside master; fi
 for i in {1..90}; do curl --noproxy '*' -fsS "http://$P1:50089/metrics" -o /dev/null && break; sleep 2; done
 curl --noproxy '*' -fsS "http://$P1:50089/metrics" -o /dev/null
-if [[ $ROLE == d ]]; then
+if [[ $ROLE == d || $ROLE == d2 ]]; then
   inside d
   if ((D_STORE > 0)); then inside store_d; fi
 else

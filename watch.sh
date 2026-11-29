@@ -259,14 +259,19 @@ def render(args, dlog_cache: dict) -> str:
 
     checks = []
     d_status = "DOWN"
-    for k in ("P1", "P2", "P3"):
+    for k in ("P1", "P2", "P3", "P4"):
         ip = env.get(k, "")
         if ip:
             checks.append(f"{k}({ip}):{check_http(f'http://{ip}:8100/health')}")
-    if env.get("D"):
-        dip = env["D"]
-        d_status = check_http(f"http://{dip}:8200/health")
-        checks.append(f"D({dip}):{d_status}")
+    d1_ip = env.get("D") or env.get("D1") or ""
+    d2_ip = env.get("D2") or ""
+    if d1_ip:
+        d_status = check_http(f"http://{d1_ip}:8200/health")
+        lbl = "D1" if d2_ip else "D"
+        checks.append(f"{lbl}({d1_ip}):{d_status}")
+    if d2_ip:
+        d2_status = check_http(f"http://{d2_ip}:8200/health")
+        checks.append(f"D2({d2_ip}):{d2_status}")
     if env.get("P1"):
         p1_ip = env["P1"]
         checks.append(f"Proxy:{check_http(f'http://{p1_ip}:8300/healthcheck')}")
@@ -305,12 +310,14 @@ def render(args, dlog_cache: dict) -> str:
     else:
         p_dp = int(run_env.get("P_DP") or 1)
         d_dp = int(run_env.get("D_DP") or 1)
-    p_cnt = int(params.get("p_count") or sum(1 for k in ("P1", "P2", "P3") if run_env.get(k)))
+    p_cnt = int(params.get("p_count") or sum(1 for k in ("P1", "P2", "P3", "P4") if run_env.get(k)))
+    d_cnt = int(params.get("d_count") or sum(1 for k in ("D", "D2") if (run_env.get(k) or (k == "D" and run_env.get("D1")))))
+    d_cnt = max(1, d_cnt)
     q_ds, q_sp, q_ps = lookup_case_quota(case_name)
     p_store_cfg = int(params.get("ps") if "ps" in params else (q_ps if q_ps is not None else int(run_env.get("P_STORE") or 64)))
     d_store_cfg = int(params.get("ds") if "ds" in params else (q_ds if q_ds is not None else 0))
     sparse_cfg = int(params.get("sparse") if "sparse" in params else (q_sp if q_sp is not None else 192))
-    topo_str = f"{p_cnt}P[DP{p_dp}xTP{16 // p_dp}]+1D[DP{d_dp}xTP{16 // d_dp}]"
+    topo_str = f"{p_cnt}P[DP{p_dp}xTP{16 // p_dp}]+{d_cnt}D[DP{d_dp}xTP{16 // d_dp}]"
     lines.append(f"当前运行: 组别={case_name}  trial={trial_name}  阶段={phase}  拓扑={topo_str}  ({d})")
 
     # Events (client progress, throughput, latency percentiles, inflight BS, errors)
@@ -468,13 +475,18 @@ def render(args, dlog_cache: dict) -> str:
                 except Exception:
                     pass
             m = samples[-1]
-            ps = [k for k in ("P1", "P2", "P3") if k in m]
+            ps = [k for k in ("P1", "P2", "P3", "P4") if k in m]
+            ds_roles = [k for k in ("D", "D2") if k in m] or (["D"] if "D" in m else [])
+            d_cnt_eff = max(1, len(ds_roles))
 
             # Active window samples (after t0 if available)
             active = [s for s in samples if t0 is None or s.get("time", 0) >= t0] or samples
             p_run_hist = [sum(float(s[p].get("running", 0)) for p in ps if p in s) for s in active]
-            d_run_hist = [float(s["D"].get("running", 0)) for s in active if "D" in s]
-            d_kv_hist = [float(s["D"].get("kv_usage", 0)) for s in active if "D" in s]
+            d_run_hist = [sum(float(s[dr].get("running", 0)) for dr in ds_roles if dr in s) for s in active]
+            d_kv_hist = [
+                sum(float(s[dr].get("kv_usage", 0)) for dr in ds_roles if dr in s) / d_cnt_eff
+                for s in active
+            ]
             p_run_mean = sum(p_run_hist) / len(p_run_hist) if p_run_hist else 0.0
             d_run_mean = sum(d_run_hist) / len(d_run_hist) if d_run_hist else 0.0
             d_run_peak = max(d_run_hist) if d_run_hist else 0.0
@@ -499,30 +511,38 @@ def render(args, dlog_cache: dict) -> str:
             else:
                 lines.append(f"P 运行态: 瞬时(旧日志未采) | 等待({pq}, 合={pq_tot}){pkv_s}")
 
-            # D running / waiting / capacity + per-DP load balance
-            has_d_run = "running" in m["D"]
-            d_cap = int(m["D"].get("capacity", 0))
+            # D running / waiting / capacity + per-DP load balance (supports 1D or 2D)
+            has_d_run = any("running" in m[dr] for dr in ds_roles)
+            d_cap = sum(int(m[dr].get("capacity", 0)) for dr in ds_roles)
             if has_d_run:
-                d_run = int(m["D"].get("running", 0))
-                d_wait = int(m["D"].get("waiting", 0))
+                d_run = sum(int(m[dr].get("running", 0)) for dr in ds_roles)
+                d_wait = sum(int(m[dr].get("waiting", 0)) for dr in ds_roles)
+                per_d_s = ""
+                if len(ds_roles) > 1:
+                    per_d_s = " [" + " ".join(
+                        f"{('D1' if dr == 'D' else dr)}={int(m[dr].get('running', 0))}(kv={100.0 * float(m[dr].get('kv_usage', 0)):.1f}%)"
+                        for dr in ds_roles
+                    ) + "]"
                 lines.append(
-                    f"D 运行态: 瞬时运行={d_run} (均 {d_run_mean:.1f} / 峰 {d_run_peak:.0f}) | "
+                    f"D 运行态: 瞬时运行={d_run}{per_d_s} (均 {d_run_mean:.1f} / 峰 {d_run_peak:.0f}) | "
                     f"总等待={d_wait} | 容量等待={d_cap}"
                 )
             else:
                 lines.append(f"D 运行态: 瞬时运行=(旧日志未采) | 容量等待={d_cap}")
-            dp_r = m["D"].get("dp_running") or []
-            dp_k = m["D"].get("dp_kv_usage") or []
-            dp_w = m["D"].get("dp_waiting") or []
-            n_dp_show = max(len(dp_r), len(dp_k))
-            if n_dp_show > 1:
-                dp_items = []
-                for idx in range(n_dp_show):
-                    r_v = f"{int(dp_r[idx])}" if idx < len(dp_r) else "-"
-                    k_v = f"{100.0 * float(dp_k[idx]):.1f}%" if idx < len(dp_k) else "-"
-                    w_v = f" w={int(dp_w[idx])}" if idx < len(dp_w) and int(dp_w[idx]) > 0 else ""
-                    dp_items.append(f"DP{idx}[run={r_v} kv={k_v}{w_v}]")
-                lines.append("D 各 DP : " + " ".join(dp_items))
+            for dr in ds_roles:
+                dp_r = m[dr].get("dp_running") or []
+                dp_k = m[dr].get("dp_kv_usage") or []
+                dp_w = m[dr].get("dp_waiting") or []
+                n_dp_show = max(len(dp_r), len(dp_k))
+                if n_dp_show > 1:
+                    dp_items = []
+                    for idx in range(n_dp_show):
+                        r_v = f"{int(dp_r[idx])}" if idx < len(dp_r) else "-"
+                        k_v = f"{100.0 * float(dp_k[idx]):.1f}%" if idx < len(dp_k) else "-"
+                        w_v = f" w={int(dp_w[idx])}" if idx < len(dp_w) and int(dp_w[idx]) > 0 else ""
+                        dp_items.append(f"DP{idx}[run={r_v} kv={k_v}{w_v}]")
+                    lbl = "D 各 DP " if len(ds_roles) == 1 else (f"{'D1' if dr == 'D' else dr} 各DP ")
+                    lines.append(f"{lbl}: " + " ".join(dp_items))
 
             # Prefix hit breakdown (Total = Local HBM + Mooncake External, plus per-P)
             q_tot = sum(m[p]["query"] - first[p]["query"] for p in ps if p in first)
@@ -543,18 +563,34 @@ def render(args, dlog_cache: dict) -> str:
             else:
                 lines.append("前缀命中: P合计 -")
 
-            # Mooncake Store occupancy (P + D)
+            # Mooncake Store occupancy (P + D) + Eviction summary
             p_st_each = " ".join(f"{p}={m['master'].get(p + '_segment_allocated_bytes', 0.0):.1f}G" for p in ps)
             p_st = sum(m["master"].get(p + "_segment_allocated_bytes", 0.0) for p in ps)
             p_cap = sum(m["master"].get(p + "_segment_total_capacity_bytes", 0.0) for p in ps) or (p_store_cfg * len(ps))
-            d_st = m["master"].get("D_segment_allocated_bytes", 0.0)
-            d_st_cap = m["master"].get("D_segment_total_capacity_bytes", 0.0) or d_store_cfg
+            d_st = sum(m["master"].get(dr + "_segment_allocated_bytes", 0.0) for dr in ds_roles)
+            d_st_cap = sum(m["master"].get(dr + "_segment_total_capacity_bytes", 0.0) for dr in ds_roles) or (d_store_cfg * d_cnt_eff)
             p_st_pct = (100.0 * p_st / p_cap) if p_cap > 0 else 0.0
-            d_st_s = f" | D已用 {d_st:.1f}/{d_st_cap:.0f} GiB" if (d_st_cap > 0 or d_st > 0) else " | D已用 0.0 GiB"
-            lines.append(f"Store   : P已用 {p_st:.1f}/{p_cap:.0f} GiB ({p_st_pct:.1f}%, {p_st_each}){d_st_s}")
+            if d_st_cap > 0 or d_st > 0:
+                d_st_each = (
+                    " (" + " ".join(
+                        f"{('D1' if dr == 'D' else dr)}={m['master'].get(dr + '_segment_allocated_bytes', 0.0):.1f}G"
+                        for dr in ds_roles
+                    ) + ")"
+                    if len(ds_roles) > 1 else ""
+                )
+                d_st_s = f" | D已用 {d_st:.1f}/{d_st_cap:.0f} GiB{d_st_each}"
+            else:
+                d_st_s = " | D已用 0.0 GiB"
+            ev_map = m["master"].get("eviction") or {}
+            ev_s = ""
+            if ev_map:
+                ev_parts = [f"{k}={v:.0f}" for k, v in sorted(ev_map.items()) if v > 0][:3]
+                if ev_parts:
+                    ev_s = " | Evict(" + " ".join(ev_parts) + ")"
+            lines.append(f"Store   : P已用 {p_st:.1f}/{p_cap:.0f} GiB ({p_st_pct:.1f}%, {p_st_each}){d_st_s}{ev_s}")
 
             # D Main KV (Host DRAM) + D Indexer K (NPU HBM)
-            kv_cur = float(m["D"].get("kv_usage", 0.0))
+            kv_cur = sum(float(m[dr].get("kv_usage", 0.0)) for dr in ds_roles) / d_cnt_eff
             plan = dlog_info.get("plan") if dlog_info else None
             avail_hbm = dlog_info.get("avail_hbm_gib") if dlog_info else None
             ratio = float(dlog_info.get("ratio") or MAIN_TO_IDX_RATIO) if dlog_info else MAIN_TO_IDX_RATIO
@@ -562,7 +598,7 @@ def render(args, dlog_cache: dict) -> str:
             idx_tag = f"[{idx_dt}] " if idx_dt else ""
             if plan and plan.get("host_gib", 0) > 0:
                 host_dp = float(plan["host_gib"])
-                host_tot = host_dp * d_dp
+                host_tot = host_dp * d_dp * d_cnt_eff
                 dev_dp = float(plan["device_gib"])
                 limiter = plan.get("limiter", "?")
                 lines.append(
@@ -582,7 +618,7 @@ def render(args, dlog_cache: dict) -> str:
                     lines.append(f"D IdxK  : {idx_tag}HBM 单DP {dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_dp * d_kv_peak:.2f}G)")
             else:
                 host_dp = float(sparse_cfg)
-                host_tot = host_dp * d_dp
+                host_tot = host_dp * d_dp * d_cnt_eff
                 dev_dp = host_dp / ratio
                 lines.append(
                     f"D 主KV  : DRAM ~{host_tot * kv_cur:.1f}/{host_tot:.0f} GiB "

@@ -10,6 +10,8 @@ set -euo pipefail
 [[ -d /home/miniconda3/bin ]] && export PATH="/home/miniconda3/bin:$PATH"
 cd "$(dirname "$0")"; base=$PWD
 source cluster.env
+D=${D:-${D1:-}}
+SSH_D=${SSH_D:-${SSH_D1:-}}
 groups_arg=${1:?F1 | F1,F5,... | all}; trial=${2:?r1}; mode=${3:-${CASE_MODE:-all}}
 [[ ${PERF_ONLY:-0} == 1 ]] && mode=perf
 case $mode in
@@ -17,6 +19,10 @@ case $mode in
   perf) phases=(perf) ;;
   *) echo "Unknown mode '$mode' (expected: all | perf)" >&2; exit 2 ;;
 esac
+if [[ -n ${D2:-} && $mode == all ]]; then
+  echo "Multi-D (D2=$D2) only supports perf-only mode in case.sh; run: bash case.sh $groups_arg $trial perf" >&2
+  exit 2
+fi
 [[ $trial =~ ^[A-Za-z0-9_-]+$ && $base =~ ^/[A-Za-z0-9_./-]+$ ]]
 if [[ $groups_arg == all ]]; then
   groups=(F1 F5 F2 F3 F4 EC1 ES1 EJ1)
@@ -41,10 +47,15 @@ hosts=(localhost)
 p_addrs=("$P1:8100")
 if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); p_addrs+=("$P2:8100"); fi
 if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); p_addrs+=("$P3:8100"); fi
-roles+=(d)
-hosts+=("${SSH_D:-$D}")
+if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); p_addrs+=("$P4:8100"); fi
+p_cnt=${#p_addrs[@]}
+d_indices=()
+d_addrs=("$D:8200")
+roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
+if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_addrs+=("$D2:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
+d_cnt=${#d_addrs[@]}
 n_nodes=${#roles[@]}
-d_idx=$((n_nodes - 1))
+d_idx=${d_indices[0]}
 name=glm52-3p1d
 dkr=(docker)
 [[ -z ${DOCKER_HOST:-} ]] || dkr=(docker -H "$DOCKER_HOST")
@@ -127,7 +138,7 @@ done
 python3 tools/verify_w2.py data/checkpoints/W2/frozen
 
 for group in "${groups[@]}"; do
-  echo "=== Starting group $group (trial $trial, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, mode=$mode) ==="
+  echo "=== Starting group $group (trial $trial, topology=${p_cnt}P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+${d_cnt}D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, mode=$mode) ==="
   for ((i=0; i<n_nodes; i++)); do
     on "$i" test -s "$base/node.sh"
     on "$i" test -s "$base/cluster.env"
@@ -142,7 +153,7 @@ for group in "${groups[@]}"; do
     pids=()
     for ((i=0; i<n_nodes; i++)); do on_root "$i" bash "$base/node.sh" up "${roles[$i]}" "$group" "$phase" "$trial" & pids+=("$!"); done
     status=0; for pid in "${pids[@]}"; do wait "$pid" || status=1; done; test "$status" = 0
-    for addr in "${p_addrs[@]}" "$D:8200"; do ready "http://$addr/health"; done
+    for addr in "${p_addrs[@]}" "${d_addrs[@]}"; do ready "http://$addr/health"; done
     ready "http://$P1:8300/healthcheck"
     out="$base/runs/$group/$trial/$phase/p1"
     if [[ $phase == blocks ]]; then
@@ -150,9 +161,13 @@ for group in "${groups[@]}"; do
     fi
     as_root "${dkr[@]}" exec "$name" bash /deploy/bench.sh
     if [[ $phase == perf ]]; then
-      on_root "$d_idx" "${dkr[@]}" exec "$name" bash -c \
-        'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
-        | write_root "$out/d-kv-summary.log" || true
+      for di in "${d_indices[@]}"; do
+        drole=${roles[$di]}
+        dsum=$([[ $drole == d ]] && echo "d-kv-summary.log" || echo "${drole}-kv-summary.log")
+        on_root "$di" "${dkr[@]}" exec "$name" bash -c \
+          'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
+          | write_root "$out/$dsum" || true
+      done
     fi
     if [[ $phase != perf ]]; then
       dlog "$out/logs/d-blocks.jsonl"

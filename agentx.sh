@@ -10,6 +10,20 @@ set -euo pipefail
 [[ -d /home/miniconda3/bin ]] && export PATH="/home/miniconda3/bin:$PATH"
 cd "$(dirname "$0")"; base=$PWD
 source cluster.env
+D=${D:-${D1:-}}
+SSH_D=${SSH_D:-${SSH_D1:-}}
+
+# One-flag preset for the unified 4P2D Preserved-Thinking benchmark contract
+if [[ ${AGENTX_BENCH_SPEC:-0} == 1 ]]; then
+  export AGENTX_REUSE_DECODED=${AGENTX_REUSE_DECODED:-1}
+  export AGENTX_REUSE_POLICY=${AGENTX_REUSE_POLICY:-spec}
+  export AGENTX_OUT_SCALE=${AGENTX_OUT_SCALE:-2.0}
+  export AGENTX_OUT_MIN=${AGENTX_OUT_MIN:-1024}
+  export AGENTX_OUT_MAX=${AGENTX_OUT_MAX:-4096}
+  export AGENTX_MAX_SEQ_TOKENS=${AGENTX_MAX_SEQ_TOKENS:-253952}
+  export AGENTX_STRICT_TOKEN_IDS=${AGENTX_STRICT_TOKEN_IDS:-1}
+  export AGENTX_SNAPSHOT_SECS=${AGENTX_SNAPSHOT_SECS:-3600,5400,7200}
+fi
 
 groups_arg=${1:?F1 | F1,F5,... | all}
 trial=${2:?r1}
@@ -54,10 +68,14 @@ hosts=(localhost)
 p_addrs=("$P1:8100")
 if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); p_addrs+=("$P2:8100"); fi
 if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); p_addrs+=("$P3:8100"); fi
-roles+=(d)
-hosts+=("${SSH_D:-$D}")
+if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); p_addrs+=("$P4:8100"); fi
+p_cnt=${#p_addrs[@]}
+d_indices=()
+d_addrs=("$D:8200")
+roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
+if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_addrs+=("$D2:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
+d_cnt=${#d_addrs[@]}
 n_nodes=${#roles[@]}
-d_idx=$((n_nodes - 1))
 name=glm52-3p1d
 dkr=(docker)
 [[ -z ${DOCKER_HOST:-} ]] || dkr=(docker -H "$DOCKER_HOST")
@@ -141,10 +159,10 @@ done
 run_tag="agentx_${trial}_d${duration}_c${concurrency}"
 think_note=""
 if [[ ${AGENTX_REUSE_DECODED:-0} == 1 ]]; then
-  think_note=", thinking=closed-loop(${AGENTX_REUSE_POLICY:-preserve}, out_scale=${AGENTX_OUT_SCALE:-1.0}, extra_think=${AGENTX_EXTRA_THINK_TOKENS:-0})"
+  think_note=", thinking=closed-loop(${AGENTX_REUSE_POLICY:-preserve}, out_scale=${AGENTX_OUT_SCALE:-1.0}, out_min=${AGENTX_OUT_MIN:-0}, out_max=${AGENTX_OUT_MAX:-0}, extra_think=${AGENTX_EXTRA_THINK_TOKENS:-0}, max_seq=${AGENTX_MAX_SEQ_TOKENS:-256000}, strict_ids=${AGENTX_STRICT_TOKEN_IDS:-0})"
 fi
 for group in "${groups[@]}"; do
-  echo "=== Starting AgentX group $group (tag=$run_tag, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, duration=${duration}s, c=${concurrency}${think_note}) ==="
+  echo "=== Starting AgentX group $group (tag=$run_tag, topology=${p_cnt}P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+${d_cnt}D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, p_apc=${P_PREFIX_CACHE:-1}, duration=${duration}s, c=${concurrency}${think_note}) ==="
   for ((i=0; i<n_nodes; i++)); do
     on "$i" test -s "$base/node.sh"
     on "$i" test -s "$base/cluster.env"
@@ -159,7 +177,7 @@ for group in "${groups[@]}"; do
   for ((i=0; i<n_nodes; i++)); do on_root "$i" bash "$base/node.sh" up "${roles[$i]}" "$group" perf "$run_tag" & pids+=("$!"); done
   status=0; for pid in "${pids[@]}"; do wait "$pid" || status=1; done; test "$status" = 0
 
-  for addr in "${p_addrs[@]}" "$D:8200"; do ready "http://$addr/health"; done
+  for addr in "${p_addrs[@]}" "${d_addrs[@]}"; do ready "http://$addr/health"; done
   ready "http://$P1:8300/healthcheck"
 
   as_root "${dkr[@]}" exec \
@@ -170,14 +188,23 @@ for group in "${groups[@]}"; do
     -e "AGENTX_REUSE_DECODED=${AGENTX_REUSE_DECODED:-0}" \
     -e "AGENTX_REUSE_POLICY=${AGENTX_REUSE_POLICY:-preserve}" \
     -e "AGENTX_OUT_SCALE=${AGENTX_OUT_SCALE:-1.0}" \
+    -e "AGENTX_OUT_MIN=${AGENTX_OUT_MIN:-0}" \
+    -e "AGENTX_OUT_MAX=${AGENTX_OUT_MAX:-0}" \
     -e "AGENTX_EXTRA_THINK_TOKENS=${AGENTX_EXTRA_THINK_TOKENS:-0}" \
+    -e "AGENTX_MAX_SEQ_TOKENS=${AGENTX_MAX_SEQ_TOKENS:-256000}" \
+    -e "AGENTX_STRICT_TOKEN_IDS=${AGENTX_STRICT_TOKEN_IDS:-0}" \
+    -e "AGENTX_SNAPSHOT_SECS=${AGENTX_SNAPSHOT_SECS:-}" \
     -e "AGENTX_TOKENIZER=${AGENTX_TOKENIZER:-/models/glm-q}" \
     "$name" python3 /deploy/tools/bench_agentx.py
 
   pout="$base/runs/$group/$run_tag/perf/p1"
-  on_root "$d_idx" "${dkr[@]}" exec "$name" bash -c \
-    'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
-    | write_root "$pout/d-kv-summary.log" || true
+  for di in "${d_indices[@]}"; do
+    drole=${roles[$di]}
+    dsum=$([[ $drole == d ]] && echo "d-kv-summary.log" || echo "${drole}-kv-summary.log")
+    on_root "$di" "${dkr[@]}" exec "$name" bash -c \
+      'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
+      | write_root "$pout/$dsum" || true
+  done
 
   for ((i=1; i<n_nodes; i++)); do on_root "$i" bash "$base/node.sh" down; done
   on_root 0 bash "$base/node.sh" down

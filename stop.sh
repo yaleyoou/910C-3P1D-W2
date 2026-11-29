@@ -6,6 +6,8 @@ set -euo pipefail
 [[ -d /home/miniconda3/bin ]] && export PATH="/home/miniconda3/bin:$PATH"
 cd "$(dirname "$0")"; base=$PWD
 source cluster.env
+D=${D:-${D1:-}}
+SSH_D=${SSH_D:-${SSH_D1:-}}
 
 pkill -f "bash .*(case|agentx)\.sh" 2>/dev/null || true
 
@@ -13,8 +15,10 @@ roles=(p1)
 hosts=(localhost)
 if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); fi
 if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); fi
+if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); fi
 roles+=(d)
 hosts+=("${SSH_D:-$D}")
+if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); fi
 n_nodes=${#roles[@]}
 
 dkr=(docker)
