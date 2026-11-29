@@ -37,6 +37,7 @@ exec > /run-data/logs/p.log 2>&1
 
 P_DP=${P_DP:-1}
 P_TP=$((16 / P_DP))
+INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 dp_args=()
 if ((P_DP > 1)); then
   dp_args=(--data-parallel-address "$NODE_IP" --data-parallel-rpc-port 29540)
@@ -55,7 +56,7 @@ exec vllm serve /models/glm-q \
     --quantization ascend \
     --dtype bfloat16 \
     --kv-cache-dtype bfloat16 \
-    --attention-config '{"indexer_kv_dtype":"int8"}' \
+    --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
     --max-model-len 256000 \
     --max-num-seqs 16 \
     --max-num-batched-tokens 4096 \

@@ -23,6 +23,7 @@ if [[ "$PHASE" != perf ]]; then export PYTHONPATH=/deploy/dhook:$PYTHONPATH; fi
 D_DP=${D_DP:-1}
 D_TP=$((16 / D_DP))
 D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-16}
+INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 cg_sizes="1"
 for sz in 2 4 8 16 32 48 64; do
   if ((sz <= D_MAX_NUM_SEQS)); then cg_sizes="$cg_sizes, $sz"; fi
@@ -44,7 +45,7 @@ exec vllm serve /models/glm-q \
     --quantization ascend \
     --dtype bfloat16 \
     --kv-cache-dtype bfloat16 \
-    --attention-config '{"indexer_kv_dtype":"int8"}' \
+    --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
     --max-model-len 256000 \
     --max-num-seqs "$D_MAX_NUM_SEQS" \
     --watermark 0.2 \

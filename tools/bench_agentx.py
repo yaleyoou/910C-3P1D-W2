@@ -61,6 +61,7 @@ else:
     'sparse': int(os.environ['SPARSE']),
     'p_dp': int(os.environ.get('P_DP', '1')),
     'd_dp': int(os.environ.get('D_DP', '1')),
+    'indexer_kv_dtype': os.environ.get('INDEXER_KV_DTYPE', 'bf16'),
     'hosts': [os.environ[k] for k in active_roles],
     'duration_s': float(duration),
     'concurrency': int(concurrency),

@@ -525,6 +525,7 @@ def extract_run(
         },
         "d_kv_and_indexer": {
             "source": kv_source,
+            "indexer_kv_dtype": g.get("indexer_kv_dtype") or (d_kv_analysis.get("indexer_kv_dtype") if d_kv_analysis else None),
             "limiter": limiter,
             "d_kv_usage_mean_pct": d_kv_pct["mean"],
             "d_kv_usage_p95_pct": d_kv_pct["p95"],
@@ -650,7 +651,7 @@ def render_single_markdown(r: dict) -> str:
         f"| **D Store 对象占用** | {fmt(st['d_store_mean_gib'], '.1f', ' GiB')} | - | {fmt(st['d_store_max_gib'], '.1f', ' GiB')} | 配额 `{q['d_store_gib']} GiB` |",
         "",
         "## 3. D 节点 Indexer K（HBM）与主 KV（DRAM）精确占用",
-        f"- **数据来源**：`{kv['source']}` | **容量瓶颈判定**：**`{kv['limiter']}`**",
+        f"- **数据来源**：`{kv['source']}`" + (f" | **Indexer K 精度**：`{kv['indexer_kv_dtype']}`" if kv.get("indexer_kv_dtype") else "") + f" | **容量瓶颈判定**：**`{kv['limiter']}`**",
         "| 存储层级 | 分配容量（单DP / 整机） | 运行期均值（单DP / 整机） | 运行期峰值（单DP / 整机） | 备注 |",
         "|---|---:|---:|---:|---|",
         f"| **D 逻辑 KV 使用率** | 100% | **{fmt(kv['d_kv_usage_mean_pct'], '.1f', '%')}** | **{fmt(kv['d_kv_usage_max_pct'], '.1f', '%')}** (P95 {fmt(kv['d_kv_usage_p95_pct'], '.1f', '%')}) | watermark 线 80% |",

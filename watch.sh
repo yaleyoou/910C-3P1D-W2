@@ -187,7 +187,7 @@ def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, al
     if not d_host:
         return None
     remote_dlog = str((REPO / p1.parent / "d/logs/d.log").resolve())
-    pattern = "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size"
+    pattern = "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]"
     remote_cmd = (
         f"f={shlex.quote(remote_dlog)}; "
         f"if test -r \"$f\"; then head -n 4000 \"$f\" | grep -E {shlex.quote(pattern)} || true; "
@@ -558,6 +558,8 @@ def render(args, dlog_cache: dict) -> str:
             plan = dlog_info.get("plan") if dlog_info else None
             avail_hbm = dlog_info.get("avail_hbm_gib") if dlog_info else None
             ratio = float(dlog_info.get("ratio") or MAIN_TO_IDX_RATIO) if dlog_info else MAIN_TO_IDX_RATIO
+            idx_dt = params.get("indexer_kv_dtype") or (dlog_info.get("indexer_kv_dtype") if dlog_info else None)
+            idx_tag = f"[{idx_dt}] " if idx_dt else ""
             if plan and plan.get("host_gib", 0) > 0:
                 host_dp = float(plan["host_gib"])
                 host_tot = host_dp * d_dp
@@ -572,12 +574,12 @@ def render(args, dlog_cache: dict) -> str:
                     idx_cur = dev_dp * kv_cur
                     idx_pk = dev_dp * d_kv_peak
                     lines.append(
-                        f"D IdxK  : HBM 单DP {idx_cur:.2f}/{dev_dp:.2f} GiB "
+                        f"D IdxK  : {idx_tag}HBM 单DP {idx_cur:.2f}/{dev_dp:.2f} GiB "
                         f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * idx_cur / avail_hbm:.1f}%, "
                         f"峰 {100.0 * idx_pk / avail_hbm:.1f}% | 满分配占 {100.0 * dev_dp / avail_hbm:.1f}%)"
                     )
                 else:
-                    lines.append(f"D IdxK  : HBM 单DP {dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_dp * d_kv_peak:.2f}G)")
+                    lines.append(f"D IdxK  : {idx_tag}HBM 单DP {dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_dp * d_kv_peak:.2f}G)")
             else:
                 host_dp = float(sparse_cfg)
                 host_tot = host_dp * d_dp
@@ -590,12 +592,12 @@ def render(args, dlog_cache: dict) -> str:
                 if avail_hbm and avail_hbm > 0:
                     idx_cur = dev_dp * kv_cur
                     lines.append(
-                        f"D IdxK  : HBM 单DP ~{idx_cur:.2f}/{dev_dp:.2f} GiB "
+                        f"D IdxK  : {idx_tag}HBM 单DP ~{idx_cur:.2f}/{dev_dp:.2f} GiB "
                         f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * idx_cur / avail_hbm:.1f}%)"
                     )
                 else:
                     lines.append(
-                        f"D IdxK  : HBM 单DP ~{dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB "
+                        f"D IdxK  : {idx_tag}HBM 单DP ~{dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB "
                         f"(按 {ratio:.2f}:1 估算; 峰 ~{dev_dp * d_kv_peak:.2f}G | 加 --fetch-dlog 查精确HBM上限)"
                     )
 

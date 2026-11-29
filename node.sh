@@ -62,6 +62,8 @@ P_TP=$((16 / P_DP))
 D_DP=${D_DP:-1}
 case $D_DP in 1|2|4|8|16) ;; *) echo "cluster.env: D_DP=$D_DP must divide 16 (1/2/4/8/16)" >&2; exit 1 ;; esac
 D_TP=$((16 / D_DP))
+INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
+case $INDEXER_KV_DTYPE in bf16|int8) ;; *) echo "cluster.env: INDEXER_KV_DTYPE=$INDEXER_KV_DTYPE must be bf16 or int8" >&2; exit 1 ;; esac
 max_sparse=$((4096 / D_TP))
 if [[ -n ${3:-} ]]; then
   read -r D_STORE SPARSE CASE_P_STORE < <(awk -v g="$3" '$1 !~ /^#/ && $1 != "case" && $1==g{print $2,$3,$4; exit}' cases.tsv)
@@ -76,9 +78,9 @@ if [[ -n ${3:-} ]]; then
   fi
 fi
 if [[ $ROLE == d ]]; then
-  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16)"
+  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16 indexer=$INDEXER_KV_DTYPE)"
 else
-  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16)"
+  echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 indexer=$INDEXER_KV_DTYPE)"
 fi
 [[ $action != check ]] || exit 0
 CASE=${3:?F1}; PHASE=${4:?cal|perf|blocks}; TRIAL=${5:?r1}
@@ -89,8 +91,8 @@ mkdir -p "$(dirname "$output")"; mkdir "$output"; mkdir "$output/logs"
 chmod a+rX "$PWD/runs" "$PWD/runs/$CASE" "$PWD/runs/$CASE/$TRIAL" "$PWD/runs/$CASE/$TRIAL/$PHASE" "$output" "$output/logs" 2>/dev/null || true
 cp cluster.env cases.tsv "$output/"
 D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-16}
-export P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS
-args=(); for var in P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS; do args+=(-e "$var"); done
+export P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE
+args=(); for var in P1 P2 P3 D IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP D_MAX_NUM_SEQS INDEXER_KV_DTYPE; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
   -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \

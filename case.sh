@@ -127,7 +127,7 @@ done
 python3 tools/verify_w2.py data/checkpoints/W2/frozen
 
 for group in "${groups[@]}"; do
-  echo "=== Starting group $group (trial $trial, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], mode=$mode) ==="
+  echo "=== Starting group $group (trial $trial, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], indexer=${INDEXER_KV_DTYPE:-bf16}, mode=$mode) ==="
   for ((i=0; i<n_nodes; i++)); do
     on "$i" test -s "$base/node.sh"
     on "$i" test -s "$base/cluster.env"
@@ -151,7 +151,7 @@ for group in "${groups[@]}"; do
     as_root "${dkr[@]}" exec "$name" bash /deploy/bench.sh
     if [[ $phase == perf ]]; then
       on_root "$d_idx" "${dkr[@]}" exec "$name" bash -c \
-        'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
+        'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
         | write_root "$out/d-kv-summary.log" || true
     fi
     if [[ $phase != perf ]]; then
