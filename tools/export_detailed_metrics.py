@@ -318,10 +318,10 @@ def extract_run(
     p_dp = g.get("p_dp", 1)
     d_dp = g.get("d_dp", 1)
 
-    has_p_running = all("running" in s[ps[0]] for s in samples) if ps else False
-    has_d_running = all("running" in s["D"] for s in samples)
-    has_d_waiting = all("waiting" in s["D"] for s in samples)
-    has_d_dp_metrics = all(isinstance(s["D"].get("dp_running"), list) and len(s["D"]["dp_running"]) > 0 for s in samples)
+    has_p_running = any("running" in s[ps[0]] for s in samples) if ps else False
+    has_d_running = any("running" in s["D"] for s in samples)
+    has_d_waiting = any("waiting" in s["D"] for s in samples)
+    has_d_dp_metrics = any(isinstance(s["D"].get("dp_running"), list) and len(s["D"]["dp_running"]) > 0 for s in samples)
 
     per_p = {}
     q_tot = loc_tot = ext_tot = 0.0
@@ -356,12 +356,12 @@ def extract_run(
 
     d_dp_telemetry = {}
     if has_d_dp_metrics:
-        n_dp_m = len(samples[0]["D"]["dp_running"])
+        n_dp_m = max(len(s["D"].get("dp_running") or []) for s in samples)
         for idx in range(n_dp_m):
             d_dp_telemetry[f"DP{idx}"] = {
-                "running": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_running"][i] if i < len(x["D"].get("dp_running", [])) else None),
-                "waiting": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_waiting"][i] if i < len(x["D"].get("dp_waiting", [])) else None),
-                "kv_usage_pct": time_stats(samples, lo, hi, lambda x, i=idx: 100.0 * x["D"]["dp_kv_usage"][i] if i < len(x["D"].get("dp_kv_usage", [])) else None),
+                "running": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_running"][i] if i < len(x["D"].get("dp_running") or []) else None),
+                "waiting": time_stats(samples, lo, hi, lambda x, i=idx: x["D"]["dp_waiting"][i] if i < len(x["D"].get("dp_waiting") or []) else None),
+                "kv_usage_pct": time_stats(samples, lo, hi, lambda x, i=idx: 100.0 * x["D"]["dp_kv_usage"][i] if i < len(x["D"].get("dp_kv_usage") or []) else None),
             }
 
     # Resolve d.log / d-kv-summary.log
