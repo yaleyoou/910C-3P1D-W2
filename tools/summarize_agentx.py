@@ -68,13 +68,30 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
     ps = [p for p in ('P1', 'P2', 'P3', 'P4') if p in before]
     ds_roles = [d for d in ('D', 'D2') if d in before]
     avg = lambda fn: time_mean(samples, lo, hi, fn)
-    q_total = sum(s_hi[p]['query'] - s_lo[p]['query'] for p in ps)
+    per_p_q = {}
+    for p in ps:
+        ql = max(0.0, s_hi[p]['query'] - s_lo[p]['query'])
+        qe = max(0.0, s_hi[p].get('ext_query', 0.0) - s_lo[p].get('ext_query', 0.0))
+        per_p_q[p] = ql if ql > 0 else qe
+    q_total = sum(per_p_q.values())
     h_total = sum((s_hi[p]['local_hit'] - s_lo[p]['local_hit']) + (s_hi[p]['ext_hit'] - s_lo[p]['ext_hit']) for p in ps)
-    hit_pct = (100.0 * h_total / q_total) if q_total > 0 else 0.0
+    if q_total <= 0 and h_total > 0:
+        # When P_PREFIX_CACHE=0 and telemetry lacked external_prefix_cache_queries_total,
+        # fall back to client prompt tokens in the same scope.
+        sent_in = 0
+        ev_p = run_dir / 'agentx-client/events.jsonl'
+        if scope == 'window' and ev_p.is_file():
+            for ev in read_jsonl(ev_p):
+                if ev.get('event') == 'send' and lo <= float(ev.get('wall_time') or 0.0) <= hi:
+                    sent_in += int(ev.get('expected_prompt_tokens') or 0)
+        q_total = float(sent_in if sent_in > 0 else bucket['input_tokens'])
+    hit_pct = min(100.0, 100.0 * h_total / q_total) if q_total > 0 else 0.0
 
     per_p = {
         p: {
-            'query': s_hi[p]['query'] - s_lo[p]['query'],
+            'query': per_p_q[p],
+            'local_query': s_hi[p]['query'] - s_lo[p]['query'],
+            'ext_query': s_hi[p].get('ext_query', 0.0) - s_lo[p].get('ext_query', 0.0),
             'local_hit': s_hi[p]['local_hit'] - s_lo[p]['local_hit'],
             'ext_hit': s_hi[p]['ext_hit'] - s_lo[p]['ext_hit'],
             'queue': avg(lambda x, p=p: x[p]['waiting']),

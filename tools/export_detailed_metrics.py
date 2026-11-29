@@ -347,8 +347,15 @@ def extract_run(
 
     per_p = {}
     q_tot = loc_tot = ext_tot = 0.0
+    used_local_q = used_ext_q = False
     for p in ps:
-        q = max(0.0, s_hi[p]["query"] - s_lo[p]["query"])
+        ql = max(0.0, s_hi[p]["query"] - s_lo[p]["query"])
+        qe = max(0.0, s_hi[p].get("ext_query", 0.0) - s_lo[p].get("ext_query", 0.0))
+        q = ql if ql > 0 else qe
+        if ql > 0:
+            used_local_q = True
+        elif qe > 0:
+            used_ext_q = True
         lh = max(0.0, s_hi[p]["local_hit"] - s_lo[p]["local_hit"])
         eh = max(0.0, s_hi[p]["ext_hit"] - s_lo[p]["ext_hit"])
         q_tot += q
@@ -358,14 +365,24 @@ def extract_run(
             "query_tokens": q,
             "local_hit_tokens": lh,
             "ext_hit_tokens": eh,
-            "total_hit_pct": (100.0 * (lh + eh) / q) if q > 0 else 0.0,
-            "local_hit_pct": (100.0 * lh / q) if q > 0 else 0.0,
-            "ext_hit_pct": (100.0 * eh / q) if q > 0 else 0.0,
+            "total_hit_pct": min(100.0, 100.0 * (lh + eh) / q) if q > 0 else None,
+            "local_hit_pct": min(100.0, 100.0 * lh / q) if q > 0 else None,
+            "ext_hit_pct": min(100.0, 100.0 * eh / q) if q > 0 else None,
             "waiting": time_stats(samples, lo, hi, lambda x, p=p: x[p]["waiting"]),
             "running": time_stats(samples, lo, hi, lambda x, p=p: x[p].get("running")) if has_p_running else None,
             "kv_usage_pct": time_stats(samples, lo, hi, lambda x, p=p: 100.0 * x[p]["kv_usage"] if "kv_usage" in x[p] else None),
             "store_gib": time_stats(samples, lo, hi, lambda x, p=p: x["master"][p + "_segment_allocated_bytes"]),
         }
+
+    q_source = "prefix_cache_queries_total" if used_local_q else ("external_prefix_cache_queries_total" if used_ext_q else "none")
+    if q_tot <= 0 and (loc_tot + ext_tot) > 0:
+        sent_in = 0
+        if scope == "window" and events:
+            for ev in events:
+                if ev.get("event") == "send" and lo <= float(ev.get("wall_time") or 0.0) <= hi:
+                    sent_in += int(ev.get("expected_prompt_tokens") or 0)
+        q_tot = float(sent_in if sent_in > 0 else in_tokens)
+        q_source = "client_prompt_tokens_fallback"
 
     p_wait_tot = time_stats(samples, lo, hi, lambda x: sum(x[p]["waiting"] for p in ps))
     p_run_tot = time_stats(samples, lo, hi, lambda x: sum(x[p]["running"] for p in ps)) if has_p_running else None
@@ -549,11 +566,12 @@ def extract_run(
         },
         "prefix_cache": {
             "query_tokens": q_tot,
+            "query_source": q_source,
             "local_hit_tokens": loc_tot,
             "ext_hit_tokens": ext_tot,
-            "total_hit_pct": (100.0 * (loc_tot + ext_tot) / q_tot) if q_tot > 0 else 0.0,
-            "local_hit_pct": (100.0 * loc_tot / q_tot) if q_tot > 0 else 0.0,
-            "ext_hit_pct": (100.0 * ext_tot / q_tot) if q_tot > 0 else 0.0,
+            "total_hit_pct": min(100.0, 100.0 * (loc_tot + ext_tot) / q_tot) if q_tot > 0 else 0.0,
+            "local_hit_pct": min(100.0, 100.0 * loc_tot / q_tot) if q_tot > 0 else 0.0,
+            "ext_hit_pct": min(100.0, 100.0 * ext_tot / q_tot) if q_tot > 0 else 0.0,
         },
         "store": {
             "p_store_mean_gib": p_store_tot["mean"],
@@ -714,8 +732,9 @@ def render_single_markdown(r: dict) -> str:
     ]
     for p, v in r["per_p"].items():
         r_str = f"{fmt(v['running']['mean'], '.2f')} / {fmt(v['running']['max'], '.0f')}" if v["running"] else "-"
+        q_cell = f"{v['query_tokens']:,.0f}" if v["query_tokens"] > 0 else f"- (ext_hit {v['ext_hit_tokens']:,.0f})"
         out.append(
-            f"| {p} | {v['query_tokens']:,.0f} | **{v['total_hit_pct']:.2f}%** | {v['local_hit_pct']:.2f}% | {v['ext_hit_pct']:.2f}% | "
+            f"| {p} | {q_cell} | **{fmt(v['total_hit_pct'], '.2f', '%')}** | {fmt(v['local_hit_pct'], '.2f', '%')} | {fmt(v['ext_hit_pct'], '.2f', '%')} | "
             f"{r_str} | {fmt(v['waiting']['mean'], '.2f')} / {fmt(v['waiting']['max'], '.0f')} | "
             f"{fmt(v['kv_usage_pct']['mean'], '.1f', '%')} | {fmt(v['store_gib']['mean'], '.1f')} / {fmt(v['store_gib']['max'], '.1f')} |"
         )
