@@ -426,7 +426,7 @@ sudo bash node.sh load
 
 校验脚本检查原始 23 GiB Docker tar 的 SHA-256，并按冻结清单解压、逐个校验实际 HTTP body。W2 固定 985 个请求、20 个根会话实例、1006 条依赖边、81,245,507 输入 tokens 和 984,784 输出 tokens。回放并发为 16 棵会话树，保留依赖、原始请求体和目标输出长度。整批跑完后计算吞吐。
 
-MemFabric 通过 `/deploy/upgrades/memfabric/enable_4t.sh` 加载；服务启动时也在容器可写层应用旧实验的一行 logger 修改。主 KV 为 BF16，Index K 为 INT8，top-k 热缓冲 4096。P seq16、batched tokens 4096、eager；D seq32、batched tokens 2048、watermark 0.2。Mooncake 使用 ascend 后端。四节点分别启动独立引擎，共用一个 Master，D 的活跃 KV 由 SfaRemoteD2HConnector 拉取。
+MemFabric 通过 `/deploy/upgrades/memfabric/enable_4t.sh` 加载；服务启动时也在容器可写层应用旧实验的一行 logger 修改。主 KV 为 BF16，Index K 默认为 BF16（可在 `cluster.env` 中通过 `INDEXER_KV_DTYPE=bf16|int8` 切换），top-k 热缓冲 4096。P seq16、batched tokens 4096、eager；D seq16（`D_MAX_NUM_SEQS` 可配）、batched tokens 2048、watermark 0.2。Mooncake 使用 ascend 后端。四节点分别启动独立引擎，共用一个 Master，D 的活跃 KV 由 SfaRemoteD2HConnector 拉取。
 
 ## 首次启动和单请求验收
 

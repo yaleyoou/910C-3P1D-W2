@@ -44,7 +44,7 @@ def read_remote_latest_dlog(repo: Path, env: dict[str, str], run_filter: str | N
         f'[[ -f "$f" ]] || {{ echo "NOT_FOUND: {pattern}" >&2; exit 1; }}; '
         f'echo "__LOG_PATH__=$f"; '
         f'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|'
-        f'dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|NPU KV cache usage" "$f" || true'
+        f'dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" "$f" || true'
     )
     # Try without sudo first (works when runs/ is world-readable), then sudo -n, then getpass + sudo -S
     probe = subprocess.run(
@@ -131,6 +131,8 @@ def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float
 
     m_cfg_dram = re.search(r"['\"]?dram_size_per_dp_GB['\"]?\s*[:=]\s*(\d+)", text)
     cfg_dram_gb = int(m_cfg_dram.group(1)) if m_cfg_dram else None
+    m_idx_dt = re.search(r"indexer_kv_dtype['\"]?\s*[:=]\s*['\"]?(bf16|bfloat16|int8|fp8|auto)['\"]?", text)
+    indexer_kv_dtype = m_idx_dt.group(1) if m_idx_dt else None
 
     # 2. Registered layer counts (indexer + main)
     m_reg = re.search(r"SFAPDRD2H D-side registered[^:]*:\s*(\d+)\s+indexer\s*\+\s*(\d+)\s+TP-shared main layers", text)
@@ -199,9 +201,9 @@ def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float
             indexer_b_per_layer_tok = raw_per_layer_tok
         indexer_source = "日志实测反推"
     else:
-        # Fallback: 256 B/layer/tok (verified on Ascend 910C GLM-5.2 int8 indexer_kv_dtype)
+        # Fallback: 256 B/layer/tok (verified on Ascend 910C GLM-5.2 for both bf16 and int8 indexer_kv_dtype)
         indexer_b_per_layer_tok = 256
-        indexer_source = "GLM-5.2 Ascend INT8 实测常量（未在日志中找到 memory plan 行）"
+        indexer_source = "GLM-5.2 Ascend 实测常量 256 B/层/tok（未在日志中找到 memory plan 行）"
 
     indexer_b_per_tok = indexer_layers * indexer_b_per_layer_tok
     indexer_b_per_block = indexer_b_per_tok * block_size
@@ -242,6 +244,7 @@ def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float
         "block_size": block_size,
         "watermark": watermark,
         "cfg_dram_gb": cfg_dram_gb,
+        "indexer_kv_dtype": indexer_kv_dtype,
         "main_layers": main_layers,
         "indexer_layers": indexer_layers,
         "main_b_per_tok": main_b_per_tok,
@@ -275,7 +278,8 @@ def print_report(src: str, r: dict) -> None:
 
     print(f"# GLM-5.2 Indexer K 与主 KV 容量匹配分析\n")
     print(f"- **日志来源**：`{src}`")
-    print(f"- **D 节点拓扑**：`DP={dp}, TP={tp}`（`EP={dp * tp}`），`block_size={bs}`，`watermark={wm}`")
+    idx_dt_s = f"，`indexer_kv_dtype={r['indexer_kv_dtype']}`" if r.get("indexer_kv_dtype") else ""
+    print(f"- **D 节点拓扑**：`DP={dp}, TP={tp}`（`EP={dp * tp}`），`block_size={bs}`，`watermark={wm}`{idx_dt_s}")
     if r["cfg_dram_gb"] is not None:
         print(f"- **本次配置 Sparse KV 池**：每 DP `{r['cfg_dram_gb']} GiB` × `{dp}` DP = 整机 **`{r['cfg_dram_gb'] * dp} GiB`**")
     print()
