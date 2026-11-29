@@ -410,6 +410,7 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
+    req_data.pop("return_token_ids", None)
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     last_exc = None
     for attempt in range(1, max_retries + 1):
@@ -554,6 +555,7 @@ async def _handle_completions(api: str, request: Request):
                             yield chunk
                             continue
                         if not chunk_str:
+                            yield chunk
                             continue
                         if chunk_str.startswith("data: "):
                             chunk_str = chunk_str[len("data: ") :]

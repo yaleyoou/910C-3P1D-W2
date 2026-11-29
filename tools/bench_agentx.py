@@ -19,6 +19,11 @@ duration = os.environ.get('AGENTX_DURATION', '3600')
 concurrency = os.environ.get('AGENTX_CONCURRENCY', '16')
 hard_stop = os.environ.get('AGENTX_HARD_STOP', '0') == '1'
 allow_warm = os.environ.get('AGENTX_ALLOW_WARM', '0') == '1'
+reuse_decoded = os.environ.get('AGENTX_REUSE_DECODED', '0') == '1'
+reuse_policy = os.environ.get('AGENTX_REUSE_POLICY', 'preserve')
+out_scale = float(os.environ.get('AGENTX_OUT_SCALE', '1.0'))
+extra_think_tokens = int(os.environ.get('AGENTX_EXTRA_THINK_TOKENS', '0'))
+tokenizer_path = os.environ.get('AGENTX_TOKENIZER', '/models/glm-q')
 
 assert os.environ['ROLE'] == 'p1'
 assert Path(trace_rel).is_file(), f'Trace file not found inside container: {trace_rel}'
@@ -60,6 +65,10 @@ else:
     'duration_s': float(duration),
     'concurrency': int(concurrency),
     'traces': trace_rel,
+    'reuse_decoded_tokens': reuse_decoded,
+    'reuse_policy': reuse_policy if reuse_decoded else 'off',
+    'out_scale': out_scale,
+    'extra_think_tokens': extra_think_tokens,
 }))
 
 before = sample()
@@ -81,6 +90,16 @@ try:
     ]
     if hard_stop:
         cmd.append('--hard-stop')
+    if reuse_decoded:
+        cmd.extend([
+            '--reuse-decoded-tokens',
+            '--reuse-policy', reuse_policy,
+            '--tokenizer', tokenizer_path,
+        ])
+    if abs(out_scale - 1.0) > 1e-9:
+        cmd.extend(['--out-scale', str(out_scale)])
+    if extra_think_tokens > 0:
+        cmd.extend(['--extra-think-tokens', str(extra_think_tokens)])
     subprocess.run(cmd, check=True)
     time.sleep(8)
     (p / 'after.json').write_text(json.dumps(sample()))

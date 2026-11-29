@@ -139,8 +139,12 @@ for ((i=0; i<n_nodes; i++)); do
 done
 
 run_tag="agentx_${trial}_d${duration}_c${concurrency}"
+think_note=""
+if [[ ${AGENTX_REUSE_DECODED:-0} == 1 ]]; then
+  think_note=", thinking=closed-loop(${AGENTX_REUSE_POLICY:-preserve}, out_scale=${AGENTX_OUT_SCALE:-1.0}, extra_think=${AGENTX_EXTRA_THINK_TOKENS:-0})"
+fi
 for group in "${groups[@]}"; do
-  echo "=== Starting AgentX group $group (tag=$run_tag, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], duration=${duration}s, c=${concurrency}) ==="
+  echo "=== Starting AgentX group $group (tag=$run_tag, topology=$((n_nodes-1))P[DP${P_DP:-1}xTP$((16/${P_DP:-1}))]+1D[DP${D_DP:-1}xTP$((16/${D_DP:-1}))], duration=${duration}s, c=${concurrency}${think_note}) ==="
   for ((i=0; i<n_nodes; i++)); do
     on "$i" test -s "$base/node.sh"
     on "$i" test -s "$base/cluster.env"
@@ -163,6 +167,11 @@ for group in "${groups[@]}"; do
     -e "AGENTX_DURATION=$duration" \
     -e "AGENTX_CONCURRENCY=$concurrency" \
     -e "AGENTX_HARD_STOP=${AGENTX_HARD_STOP:-0}" \
+    -e "AGENTX_REUSE_DECODED=${AGENTX_REUSE_DECODED:-0}" \
+    -e "AGENTX_REUSE_POLICY=${AGENTX_REUSE_POLICY:-preserve}" \
+    -e "AGENTX_OUT_SCALE=${AGENTX_OUT_SCALE:-1.0}" \
+    -e "AGENTX_EXTRA_THINK_TOKENS=${AGENTX_EXTRA_THINK_TOKENS:-0}" \
+    -e "AGENTX_TOKENIZER=${AGENTX_TOKENIZER:-/models/glm-q}" \
     "$name" python3 /deploy/tools/bench_agentx.py
 
   pout="$base/runs/$group/$run_tag/perf/p1"

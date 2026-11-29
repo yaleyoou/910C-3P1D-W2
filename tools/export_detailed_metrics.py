@@ -549,6 +549,7 @@ def extract_run(
         "d_dp_telemetry": d_dp_telemetry,
         "d_log_iterations": d_log_iters,
         "p1_log_iterations": p1_log_iters,
+        "thinking_replay": csum.get("thinking_replay") if kind == "agentx" else None,
     }
 
 
@@ -614,6 +615,17 @@ def render_single_markdown(r: dict) -> str:
         "",
         f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}`",
         f"- **配额**：P Store `{q['p_store_per_node_gib']} GiB × {r['p_count']} = {q['p_store_total_gib']} GiB` | D Store `{q['d_store_gib']} GiB` | D Sparse `{q['d_sparse_per_dp_gib']} GiB × {r['d_dp']} DP = {q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`**",
+    ]
+    tr = r.get("thinking_replay")
+    if isinstance(tr, dict) and tr.get("enabled"):
+        out.append(
+            f"- **闭环 Thinking 解码复用**：`policy={tr.get('reuse_policy', 'preserve')}`, `out_scale={tr.get('out_scale', 1.0)}`, "
+            f"`extra_think={tr.get('extra_think_tokens', 0)}` | 复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | "
+            f"复用解码 tokens `{tr.get('total_reused_decoded_tokens', 0):,}` "
+            f"(`{100.0 * float(tr.get('decoded_reuse_ratio') or 0.0):.1f}%` of captured) | "
+            f"来源 `{tr.get('token_id_sources', {})}`"
+        )
+    out += [
         "",
         "## 1. 吞吐（Throughput）与延迟分位（TTFT / TPOT / E2E）",
         "| 指标 | 数值 | 指标 | 数值 |",

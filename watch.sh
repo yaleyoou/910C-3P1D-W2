@@ -322,6 +322,8 @@ def render(args, dlog_cache: dict) -> str:
     if ev:
         sent = done = err = cancelled = 0
         in_tok = out_tok = 0
+        reused_turns = reused_tok = captured_tok = 0
+        tok_src_counts = {}
         cur_inflight = peak_inflight = 0
         ttfts, tpots, e2es = [], [], []
         done_samples = []  # (end_unix, prompt_tokens, completion_tokens)
@@ -352,6 +354,14 @@ def render(args, dlog_cache: dict) -> str:
                     ct = int(u.get("completion_tokens") or 0)
                     in_tok += pt
                     out_tok += ct
+                    rt = int(r.get("reused_decoded_tokens") or 0)
+                    if rt > 0:
+                        reused_turns += 1
+                        reused_tok += rt
+                    captured_tok += int(r.get("decoded_token_ids_captured") or 0)
+                    tsrc = r.get("token_id_source")
+                    if tsrc:
+                        tok_src_counts[tsrc] = tok_src_counts.get(tsrc, 0) + 1
                     eu = r.get("end_unix") or r.get("wall_time")
                     if eu is not None:
                         eu = float(eu)
@@ -397,6 +407,16 @@ def render(args, dlog_cache: dict) -> str:
             dur_cfg = float(params.get("duration_s") or 0)
             dur_s = f" / {fmt_dur(dur_cfg)} ({min(100.0, 100.0 * elapsed / dur_cfg):.1f}%)" if dur_cfg > 0 else ""
             lines.append(f"AgentX  : 已完成 {done} | 在途 {inflight} (峰 {peak_inflight}) | 失败 {err_s} | 已跑 {fmt_dur(elapsed)}{dur_s}")
+            if params.get("reuse_decoded_tokens") or reused_tok > 0 or tok_src_counts:
+                pol = params.get("reuse_policy", "preserve")
+                osc = params.get("out_scale", 1.0)
+                turn_pct = (100.0 * reused_turns / done) if done > 0 else 0.0
+                tok_pct = (100.0 * reused_tok / captured_tok) if captured_tok > 0 else 0.0
+                src_s = ",".join(f"{k}={v}" for k, v in sorted(tok_src_counts.items())) or "-"
+                lines.append(
+                    f"Thinking: 闭环解码复用({pol}, scale={osc:g}) | 复用轮次 {reused_turns}/{done} ({turn_pct:.1f}%) | "
+                    f"复用解码 {fmt_num(reused_tok)} tok ({tok_pct:.1f}% of out) | 来源 {src_s}"
+                )
 
         avg_in = fmt_num(in_tok / done) if done > 0 else "-"
         avg_out = fmt_num(out_tok / done) if done > 0 else "-"
@@ -603,5 +623,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
 PY

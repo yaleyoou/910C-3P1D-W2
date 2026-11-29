@@ -644,6 +644,25 @@ bash agentx.sh F1,F5,F2,EC1,ES1,EJ1 r1 3600 16
     python3 tools/analyze_indexer_kv.py --run F1/r6/perf
     ```
 
+### 7.1 带 Preserved Thinking 的闭环 AgentX 回放（`agentx_thinking.sh`）
+
+标准 `agentx.sh` 仅按轨迹 `hash_ids` 合成前缀 token IDs，不将 D 在上一轮实际解码出的 token 拼回下一轮（因此无法触发对 Decode 阶段生成 KV 的命中）。若要模拟 **Preserved Thinking / Interleaved Thinking**（保留思维链、下一轮复用上一轮真实解码输出）：
+
+```bash
+# 一键闭环回放（沿用当前 cluster.env 和 cases.tsv，例如 1P1D DP4_128 跑 30 分钟 c=32）：
+bash agentx_thinking.sh DP4_128 r1_think 1800 32
+
+# 可选参数：
+#   AGENTX_REUSE_POLICY=preserve (默认，保留所有解码 token，包括原轨迹被剥离 thinking 的长输出轮次，平均输入长度仅 +2.6%，可复用 ~86% 解码 token)
+#   AGENTX_REUSE_POLICY=fit      (严格保持原轨迹 in 长度，仅在 delta_in >= out 轮次拼接，可复用 ~51% 解码 token)
+#   AGENTX_OUT_SCALE=2.0         (可选：按倍率放大每轮输出长度，模拟更重 thinking)
+AGENTX_REUSE_POLICY=fit bash agentx_thinking.sh DP4_128 r1_fit 1800 32
+```
+
+- **实现机制**：回放客户端向 `/v1/completions` 发送 `return_token_ids: true` 获取 D 实际解码出的精确 token IDs（若服务端不支持则自动无损回退到容器内 `/models/glm-q` tokenizer），按会话树谱系将 `Turn t` 的真实 `prompt_ids + gen_ids` 原样拼入 `Turn t+1` 的前缀，并在分叉/微调轮次保留公共前缀处已拼接的历史解码 token，不破坏 P/Store 前缀缓存。
+- **实时观测**：`sudo bash watch.sh` 会额外显示 `Thinking:` 行（复用轮次占比、复用解码 token 总量、token ID 获取来源）；跑完后 `agentx-client/summary.json` 与 `detailed-report.md` 均包含完整 `thinking_replay` 统计。
+- **架构说明**：当前 `services/d.sh` 中 D 为 `kv_consumer`（不把解码 KV 写回 Mooncake Store），闭环拼接后 `Turn t+1` 的解码段 token 与 D 端上轮真实解码 KV **完全一致**，可在开启 `--enable-prefix-caching` 的 D 端本地缓存命中（或用于后续评估 D 写回 Store / KV 复用收益）。
+
 ## 手动分步启动
 
 四台可分别登录并有普通 sudo 权限时，可在四台分别运行 `sudo bash node.sh up p1 F1 cal r1`、`... up p2 ...`、`... up p3 ...`、`... up d ...`。先在 P1 发起，其他三台随即启动。各节点 `sudo docker exec glm52-3p1d ...` 使用同一个本机容器名。P1 执行 `sudo docker exec glm52-3p1d bash /deploy/bench.sh`。cal/blocks 完成后把 D 的 `/run-data/logs/d-blocks.jsonl` 拷到同阶段 P1 的 `logs/` 下，cal 在 P1 容器执行 `python3 /deploy/tools/check_probe.py /run-data`。每个阶段结束在四台分别执行 `sudo bash node.sh down`。
