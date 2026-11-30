@@ -93,6 +93,7 @@ class Lineage:
     block_pos: array  # array('I'), len == len(hash_ids) + 1
     prompt_ids: array  # array('I'), exact sent prompt IDs
     gen_ids: array     # array('I'), exact decoded token IDs from D
+    http_request_id: str = ''
 
 
 def _lcp_len(a: tuple[int, ...], b: tuple[int, ...]) -> int:
@@ -775,6 +776,8 @@ async def run_replay(args: argparse.Namespace) -> None:
             if reuse_decoded:
                 send_kw['reused_decoded_tokens'] = reused_decoded
                 send_kw['reuse_match_kind'] = match_kind
+                if best_idx >= 0 and reused_decoded > 0:
+                    send_kw['parent_http_request_id'] = lineages[best_idx].http_request_id
             log_event('send', **send_kw)
             try:
                 for attempt in (0, 1):
@@ -922,6 +925,7 @@ async def run_replay(args: argparse.Namespace) -> None:
                         block_pos=block_pos,
                         prompt_ids=prompt_arr,
                         gen_ids=array('I', gen_ids),
+                        http_request_id=http_id,
                     )
                     update_lineages(
                         lineages,
@@ -1161,7 +1165,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         '--bench-spec',
         action='store_true',
-        help='Apply unified Preserved-Thinking benchmark contract: reuse=spec, out=min(4096,max(1024,raw*2)), max_seq=253952, strict-token-ids, snapshots=3600,5400,7200',
+        help='Apply unified Preserved-Thinking benchmark contract: reuse=spec, out=min(10240,max(1024,raw*3)), max_seq=253952, strict-token-ids, snapshots=3600,5400,7200',
     )
     p.add_argument(
         '--reuse-decoded-tokens',
@@ -1197,9 +1201,9 @@ def parse_args() -> argparse.Namespace:
     if args.bench_spec:
         args.reuse_decoded_tokens = True
         args.reuse_policy = 'spec'
-        args.out_scale = 2.0
+        args.out_scale = 3.0
         args.out_min = 1024
-        args.out_max = 4096
+        args.out_max = 10240
         args.max_seq_tokens = 253952
         args.strict_token_ids = True
         if not args.snapshot_secs:

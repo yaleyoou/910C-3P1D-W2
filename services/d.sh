@@ -21,15 +21,22 @@ mkdir -p /run-data/logs
 source /deploy/upgrades/memfabric/enable_4t.sh
 exec > /run-data/logs/d.log 2>&1
 
-if [[ "$PHASE" != perf ]]; then export PYTHONPATH=/deploy/dhook:$PYTHONPATH; fi
+export PYTHONPATH=/deploy/dhook${PYTHONPATH:+:$PYTHONPATH}
 D_DP=${D_DP:-1}
 D_TP=$((16 / D_DP))
-D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-16}
+D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-20}
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 cg_sizes="1"
+last_cg=1
 for sz in 2 4 8 16 32 48 64; do
-  if ((sz <= D_MAX_NUM_SEQS)); then cg_sizes="$cg_sizes, $sz"; fi
+  if ((sz <= D_MAX_NUM_SEQS)); then
+    cg_sizes="$cg_sizes, $sz"
+    last_cg=$sz
+  fi
 done
+if ((D_MAX_NUM_SEQS > last_cg)); then
+  cg_sizes="$cg_sizes, $D_MAX_NUM_SEQS"
+fi
 dp_args=()
 if ((D_DP > 1)); then
   dp_args=(--data-parallel-address "$D_IP" --data-parallel-rpc-port 29550)

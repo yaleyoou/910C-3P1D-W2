@@ -38,6 +38,7 @@ exec > /run-data/logs/p.log 2>&1
 
 P_DP=${P_DP:-1}
 P_TP=$((16 / P_DP))
+P_MAX_NUM_SEQS=${P_MAX_NUM_SEQS:-20}
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
 P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-4096}
@@ -65,7 +66,7 @@ exec vllm serve /models/glm-q \
     --kv-cache-dtype bfloat16 \
     --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
     --max-model-len 256000 \
-    --max-num-seqs 16 \
+    --max-num-seqs "$P_MAX_NUM_SEQS" \
     --max-num-batched-tokens "$P_MAX_NUM_BATCHED_TOKENS" \
     --block-size 128 \
     --gpu-memory-utilization 0.85 \

@@ -4,7 +4,24 @@
 > - **Prefill（4 台，`DP2 × TP8 × EP16`，每台 `P_STORE = 640 GiB`）**：`P1=61.28.30.27`（控制机）、`P2=61.28.30.26`、`P3=61.28.30.29`、`P4=61.28.30.21`
 > - **Decode（2 台，`DP4 × TP4 × EP16`，每台 `D_sparse = 128×4 = 512 GiB` + `D_store = 128 GiB` = `640 GiB`）**：`D1=61.28.30.30`、`D2=61.28.30.23`
 > - **全集群对称预算**：`6 × 640 GiB = 3,840 GiB (3.75 TiB)`（`2,816 GiB Mooncake Store + 1,024 GiB HiSparse`）
-> - **精度与回放契约**：主 KV `bfloat16`、Indexer K `bf16`；`AGENTX_BENCH_SPEC=1` 自动启用 Preserved Thinking 统一契约（`reuse=spec`、`out=min(4096,max(1024,raw*2))`、`max_seq=253952`、`strict-token-ids`、`3600/5400/7200s` 快照）。
+> - **精度与回放契约**：主 KV `bfloat16`、Indexer K `bf16`；`AGENTX_BENCH_SPEC=1` 自动启用 Preserved Thinking 统一契约（`reuse=spec`、`out=min(10240,max(1024,raw*3))`、`max_seq=253952`、`strict-token-ids`、`3600/5400/7200s` 快照）。
+
+## 6 TiB 配额组 `B4P2D_6T`（P 每机 1 TiB Store + D 每 DP 256 GiB HiSparse，max-num-seqs=20）
+
+沿用已有的六节点 `cluster.env`，四台 P 为 `DP2 × TP8`，两台 D 为 `DP4 × TP4`，Indexer K 为 BF16。
+
+| 配置 | 生效值 |
+|---|---|
+| P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
+| P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
+| P / D 单 DP 并发与捕图 | `--max-num-seqs 20`（2D×4DP=**160 decode 槽**，4P×2DP=**160 prefill 槽**）；D 端 `cudagraph_capture_sizes=[1, 2, 4, 8, 16, 20]` |
+| P / D 的 HBM 利用率上限 | `--gpu-memory-utilization 0.85`（对应 `MEM_FRACTION_STATIC=0.85`） |
+| Mooncake Store（P 侧） | **每台 P 1024 GiB (1 TiB)**，四台合计 **4096 GiB (4 TiB)**；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
+| D 的 HiSparse 主 KV 池 | **每 DP 256 GiB**，每台 D（DP4）**1024 GiB (1 TiB)**，两台合计 **2048 GiB (2 TiB)**；`keep_device_kv_cache=false`，`--watermark 0.1` |
+| D 的 Mooncake Store | 0 GiB |
+| AgentX Preserved Thinking | `AGENTX_BENCH_SPEC=1`：`reuse=spec`、`out_scale=3.0`、`out_min=1024`、`out_max=10240`、`max_seq=253952`、`strict_ids=1` |
+
+两池配置配额合计 **6144 GiB (6 TiB)**（`4 TiB P Mooncake Store + 2 TiB D HiSparse DRAM`）。`B4P2D_6T` 在 `cases.tsv` 内自带 `D_max_num_seqs=20` 覆盖，沿用现有 `cluster.env` 即可自动生效。
 
 ## 3 TiB 配额组 `B4P2D_3T`
 
@@ -32,7 +49,7 @@
   files=(
     agentx.sh bench.sh case.sh cases.tsv
     node.sh logs.sh sync_code.sh watch.sh
-    setup_nodes.sh stop.sh services/ tools/ RUN_4P2D.md
+    setup_nodes.sh stop.sh services/ tools/ dhook/ RUN_4P2D.md
   )
   git checkout FETCH_HEAD -- "${files[@]}"
   bash sync_code.sh
@@ -56,7 +73,7 @@
 ```bash
 cd /home/c60040001/yxy/910C-3P1D-W2
 git fetch origin
-git checkout origin/main -- agentx.sh bench.sh case.sh cases.tsv logs.sh node.sh services/ setup_nodes.sh stop.sh sync_code.sh tools/ watch.sh
+git checkout origin/main -- agentx.sh bench.sh case.sh cases.tsv dhook/ logs.sh node.sh services/ setup_nodes.sh stop.sh sync_code.sh tools/ watch.sh
 ```
 
 ---
@@ -128,7 +145,8 @@ IMAGE=sha256:b3c4ed45ab4433bda7a306fdaabdd33481d32df9fd41b54dc0c6066602c34fc6
 P_STORE=640
 P_DP=2
 D_DP=4
-D_MAX_NUM_SEQS=16
+P_MAX_NUM_SEQS=20
+D_MAX_NUM_SEQS=20
 INDEXER_KV_DTYPE=bf16
 P_PREFIX_CACHE=0
 EOF
@@ -238,8 +256,8 @@ AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D r1 7200 128
 ```bash
 cd /home/c60040001/yxy/910C-3P1D-W2
 
-# 实时看板（每 5s 刷新，支持 4P2D、双 D 各 DP 负载、Evict 计数、bf16 标记）
-sudo bash watch.sh --fetch-dlog
+# 实时看板（每 2s 刷新，支持 4P2D、双 D 各 DP 负载、Batch/HBM/DRAM Tag 命中）
+bash watch.sh --fetch-dlog
 ```
 
 查看任意节点/服务日志：

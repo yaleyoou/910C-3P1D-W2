@@ -11,5 +11,7 @@ DP4_128	0	128
 # 4P2D 对标 640 GiB/机（总 3,840 GiB）：4P×640G Store + 2D×(128G Store + 128G×4DP HiSparse)
 B4P2D	128	128	640
 # B4P2D_3T：4P×384 GiB Store + 2D×(4DP×192 GiB HiSparse)，共 3072 GiB。
-# 可选尾列依次为 P_store_GiB、P_max_num_batched_tokens、P_prefix_cache。
+# 可选尾列依次为 P_store_GiB、P_max_num_batched_tokens、P_prefix_cache、D_max_num_seqs。
 B4P2D_3T	0	192	384	8192	1
+# B4P2D_6T：4P×1024 GiB Store (4 TiB) + 2D×(4DP×256 GiB HiSparse=2 TiB)，共 6144 GiB (6 TiB)；D max-num-seqs=20（cudagraph=[1,2,4,8,16,20]）。
+B4P2D_6T	0	256	1024	8192	1	20

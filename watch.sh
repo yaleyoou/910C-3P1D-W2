@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# Real-time comprehensive progress monitor for W2 (case.sh) and AgentX (agentx.sh).
+# Real-time TUI monitor for 910C-3P1D-W2 / 4P2D AgentX & W2 benchmarks.
+# Zero third-party dependencies (pure Python 3 stdlib + ANSI/Unicode box drawing).
 # Usage:
-#   sudo bash watch.sh                  # Refresh every 5s on latest run
-#   sudo bash watch.sh 2                # Refresh every 2s
-#   bash watch.sh --once                # Single snapshot (no screen clear)
-#   bash watch.sh --run runs/.../p1     # Watch a specific run directory
+#   bash watch.sh                       # Live TUI (refresh every 2s) on latest run; auto-saves on finish / Ctrl+C
+#   bash watch.sh 1                     # Live TUI refreshing every 1s
+#   bash watch.sh --once                # Render one frame and exit
+#   bash watch.sh --once --save         # Render one frame and save watch-final.{txt,ansi,json} in run dir
+#   bash watch.sh --run runs/.../p1     # Monitor a specific p1 run directory
+#   bash watch.sh --plain               # Render without ANSI colors
 set -euo pipefail
 [[ -d /home/miniconda3/bin ]] && export PATH="/home/miniconda3/bin:$PATH"
 cd "$(dirname "$0")"
 exec python3 - "$@" <<'PY'
 import argparse
+import concurrent.futures
 import glob
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.request
 
 REPO = Path.cwd()
@@ -31,14 +37,154 @@ except Exception:
 MAIN_TO_IDX_RATIO = (78 * (512 + 64) * 2) / (21 * 256)  # 89856 / 5376 = 16.7143
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+# ANSI 256-color palette matching clean dark-mode terminal dashboards
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[38;5;244m"
+BORDER = "\x1b[38;5;240m"
+CYAN = "\x1b[38;5;45m"
+CYAN_B = "\x1b[1;38;5;45m"
+GREEN = "\x1b[38;5;48m"
+GREEN_B = "\x1b[1;38;5;48m"
+YELLOW = "\x1b[38;5;220m"
+RED = "\x1b[38;5;203m"
+RED_B = "\x1b[1;38;5;203m"
+PURPLE = "\x1b[38;5;141m"
+PURPLE_B = "\x1b[1;38;5;141m"
+WHITE = "\x1b[38;5;255m"
+WHITE_B = "\x1b[1;38;5;255m"
+GRAY = "\x1b[38;5;248m"
+BG_GREEN = "\x1b[1;30;48;5;48m"
+BG_YELLOW = "\x1b[1;30;48;5;220m"
+BG_CYAN = "\x1b[1;30;48;5;45m"
+BG_RED = "\x1b[1;97;48;5;203m"
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def vis_len(s: str) -> int:
+    clean = strip_ansi(s)
+    total = 0
+    for ch in clean:
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def truncate_ansi(s: str, max_w: int) -> str:
+    if vis_len(s) <= max_w:
+        return s
+    out = []
+    w = 0
+    i = 0
+    n = len(s)
+    has_ansi = False
+    while i < n:
+        if s[i] == "\x1b":
+            m = ANSI_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                has_ansi = True
+                continue
+        ch = s[i]
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > max_w - 1:
+            out.append("…")
+            w += 1
+            break
+        out.append(ch)
+        w += cw
+        i += 1
+    if has_ansi:
+        out.append(RST)
+    return "".join(out)
+
+
+def pad_vis(s: str, width: int) -> str:
+    s = truncate_ansi(s, width)
+    gap = width - vis_len(s)
+    return s + (" " * gap if gap > 0 else "")
+
+
+def pct_color(pct: float, warn: float = 75.0, crit: float = 90.0) -> str:
+    if pct >= crit:
+        return RED
+    if pct >= warn:
+        return YELLOW
+    return GREEN
+
+
+def bar(frac: float, width: int, fill_color: str = CYAN, empty_color: str = BORDER) -> str:
+    f = max(0.0, min(1.0, frac))
+    filled = int(round(f * width))
+    empty = width - filled
+    return f"{fill_color}{'█' * filled}{empty_color}{'░' * empty}{RST}"
+
+
+def sparkline(vals: list[float], width: int, color: str = GREEN) -> str:
+    if not vals:
+        return f"{DIM}{'·' * width}{RST}"
+    if len(vals) > width:
+        step = len(vals) / width
+        sampled = [vals[int(i * step)] for i in range(width)]
+    else:
+        sampled = vals
+    hi = max(sampled)
+    lo = min(sampled)
+    chars = []
+    for v in sampled:
+        if hi <= lo:
+            idx = 4 if hi > 0 else 0
+        else:
+            idx = int(round((v - lo) / (hi - lo) * (len(SPARK_CHARS) - 1)))
+        chars.append(SPARK_CHARS[max(0, min(len(SPARK_CHARS) - 1, idx))])
+    pad_left = " " * max(0, width - len(chars))
+    return f"{pad_left}{color}{''.join(chars)}{RST}"
+
+
+def render_box(title: str, rows: list[str], width: int, right_title: str = "", border_color: str = BORDER, title_color: str = CYAN_B) -> list[str]:
+    inner = width - 2
+    left_hdr = f"{border_color}╭─ {title_color}{title}{RST}{border_color} "
+    right_hdr = f" {DIM}{right_title}{RST}{border_color} ─╮{RST}" if right_title else f"─╮{RST}"
+    dash_w = max(1, width - vis_len(left_hdr) - vis_len(right_hdr))
+    top = f"{left_hdr}{'─' * dash_w}{right_hdr}"
+    out = [top]
+    for r in rows:
+        body = pad_vis(r, inner - 2)
+        out.append(f"{border_color}│{RST} {body} {border_color}│{RST}")
+    out.append(f"{border_color}╰{'─' * inner}╯{RST}")
+    return out
+
+
+def hstack(left_lines: list[str], right_lines: list[str], gap: int = 2) -> list[str]:
+    w_l = vis_len(left_lines[0]) if left_lines else 0
+    w_r = vis_len(right_lines[0]) if right_lines else 0
+    h = max(len(left_lines), len(right_lines))
+    spacer = " " * gap
+    out = []
+    for i in range(h):
+        l = left_lines[i] if i < len(left_lines) else (" " * w_l)
+        r = right_lines[i] if i < len(right_lines) else (" " * w_r)
+        out.append(l + spacer + r)
+    return out
+
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Real-time monitor for 910C-3P1D-W2 / AgentX")
-    p.add_argument("interval", nargs="?", type=float, default=5.0, help="Refresh interval in seconds (default: 5)")
-    p.add_argument("--once", action="store_true", help="Print one snapshot and exit without clearing screen")
+    p = argparse.ArgumentParser(description="Real-time TUI monitor for 910C-3P1D-W2 / 4P2D AgentX")
+    p.add_argument("interval", nargs="?", type=float, default=2.0, help="Refresh interval in seconds (default: 2)")
+    p.add_argument("--once", action="store_true", help="Print one frame and exit without clearing screen")
     p.add_argument("--run", dest="run_dir", default=None, help="Explicit p1 run directory to watch")
     p.add_argument("--fetch-dlog", action="store_true", help="Prompt once for D sudo password if needed to cache exact HBM/DRAM startup plan")
     p.add_argument("--no-dlog", action="store_true", help="Skip SSH lookup of D d.log startup plan")
+    p.add_argument("--plain", action="store_true", help="Strip ANSI colors (plain Unicode box drawing)")
+    p.add_argument("--width", type=int, default=0, help="Override dashboard width in columns")
+    p.add_argument("--save", nargs="?", const="AUTO", default=None, help="Save final snapshot (.txt/.ansi/.json) to prefix (default: <run_dir>/watch-final)")
+    p.add_argument("--no-save", action="store_true", help="Disable automatic snapshot save on run finish / Ctrl+C")
     return p.parse_args()
 
 
@@ -65,87 +211,100 @@ def lookup_case_quota(case_name: str):
             continue
         parts = line.split()
         if parts[0] == case_name and len(parts) >= 3:
-            ds = int(parts[1])
-            sp = int(parts[2])
             ps = int(parts[3]) if len(parts) >= 4 else None
-            return ds, sp, ps
+            return int(parts[1]), int(parts[2]), ps
     return None, None, None
+
+
+def latest_run(explicit: str | None) -> str | None:
+    if explicit:
+        p = Path(explicit)
+        for sub in (p / "perf" / "p1", p / "p1"):
+            if sub.is_dir():
+                return str(sub)
+        return explicit
+    cands = glob.glob("runs/*/*/*/p1")
+    if not cands:
+        return None
+    return max(cands, key=lambda d: max(
+        [os.path.getmtime(d)] + [os.path.getmtime(f) for f in glob.glob(os.path.join(d, "*"))]
+    ))
 
 
 def check_http(url: str) -> str:
     try:
-        with opener.open(url, timeout=2) as r:
+        with opener.open(url, timeout=0.8) as r:
             return str(r.status)
     except Exception:
         return "DOWN"
 
 
+def check_all_http(targets: list[tuple[str, str]]) -> dict[str, str]:
+    if not targets:
+        return {}
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        futs = {pool.submit(check_http, url): key for key, url in targets}
+        for fut, key in futs.items():
+            out[key] = fut.result()
+    return out
+
+
 def fetch_live_ext_prefix(ip: str):
-    """Scrape live external_prefix_cache_{queries,hits}_total from a P node (used when P_PREFIX_CACHE=0)."""
+    if not ip:
+        return None
     try:
-        with opener.open(f"http://{ip}:8100/metrics", timeout=2) as r:
-            text = r.read().decode("utf-8", errors="ignore")
+        with opener.open(f"http://{ip}:8100/metrics", timeout=1.5) as r:
+            txt = r.read().decode("utf-8", errors="ignore")
     except Exception:
         return None
-    eq = eh = 0.0
-    found = False
-    for line in text.splitlines():
+    q = h = 0.0
+    found_q = False
+    for line in txt.splitlines():
         if not line or line.startswith("#"):
             continue
-        head = line.split("{", 1)[0].split(" ", 1)[0]
-        if head == "vllm:external_prefix_cache_queries_total":
-            try:
-                eq += float(line.rsplit(" ", 1)[-1])
-                found = True
-            except ValueError:
-                pass
-        elif head == "vllm:external_prefix_cache_hits_total":
-            try:
-                eh += float(line.rsplit(" ", 1)[-1])
-            except ValueError:
-                pass
-    return (eq, eh) if found else None
+        if line.startswith("vllm:external_prefix_cache_queries_total"):
+            q += float(line.rsplit(" ", 1)[-1])
+            found_q = True
+        elif line.startswith("vllm:external_prefix_cache_hits_total"):
+            h += float(line.rsplit(" ", 1)[-1])
+    return (q, h) if found_q else None
 
 
 def fmt_dur(sec: float) -> str:
-    sec = int(max(0, sec))
-    m, s = divmod(sec, 60)
-    h, m = divmod(m, 60)
-    return f"{h:d}h{m:02d}m{s:02d}s" if h else f"{m:d}m{s:02d}s"
+    sec = max(0, int(sec))
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def fmt_num(v: float) -> str:
-    if v >= 1_000_000:
-        return f"{v / 1_000_000:.2f}M"
-    if v >= 10_000:
-        return f"{v / 1_000:.1f}k"
-    if v >= 1_000:
-        return f"{v / 1_000:.2f}k"
-    return f"{v:.1f}"
+def fmt_num(n: float) -> str:
+    if n >= 1e9:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1e6:
+        return f"{n / 1e6:.2f}M"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f}k"
+    return f"{n:.0f}"
 
 
-def pct_val(vals, q: float):
-    if not vals:
+def pct_val(sorted_vals: list[float], q: float) -> float | None:
+    if not sorted_vals:
         return None
-    s = sorted(vals)
-    return s[min(len(s) - 1, int((len(s) - 1) * q))]
+    return sorted_vals[int((len(sorted_vals) - 1) * q)]
 
 
-def fmt_p(vals, unit: str = "", prec: int = 2) -> str:
+def dist_summary(vals: list[float]) -> dict[str, float | None]:
     if not vals:
-        return "-"
+        return {"mean": None, "p50": None, "p90": None, "p95": None, "p99": None}
     s = sorted(vals)
-    n = len(s)
-    mean = sum(s) / n
-    p50 = s[int((n - 1) * 0.50)]
-    p90 = s[int((n - 1) * 0.90)]
-    p95 = s[int((n - 1) * 0.95)]
-    p99 = s[int((n - 1) * 0.99)]
-    f = f"{{:.{prec}f}}"
-    return (
-        f"均值 {f.format(mean)}{unit} | "
-        f"P50 {f.format(p50)} | P90 {f.format(p90)} | P95 {f.format(p95)} | P99 {f.format(p99)}"
-    )
+    return {
+        "mean": sum(s) / len(s),
+        "p50": pct_val(s, 0.50),
+        "p90": pct_val(s, 0.90),
+        "p95": pct_val(s, 0.95),
+        "p99": pct_val(s, 0.99),
+    }
 
 
 def parse_dlog_plan(text: str, env: dict):
@@ -193,13 +352,13 @@ def parse_dlog_plan(text: str, env: dict):
         "plan": plan,
         "keep_device_kv_cache": keep_dev,
         "indexer_alloc_gib_per_dp": idx_alloc_dp,
+        "watermark": None,
         "ratio": MAIN_TO_IDX_RATIO,
     }
 
 
 def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, allow_prompt: bool = False):
     p1 = Path(run_p1_dir)
-    # 1. Local cached plan/summary or shared-filesystem sibling d.log
     for cand in (p1 / "d-kv-plan.log", p1 / "d-kv-summary.log", p1.parent / "d/logs/d.log"):
         if cand.is_file():
             try:
@@ -213,7 +372,6 @@ def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, al
     if not allow_ssh:
         return None
 
-    # 2. 1-time SSH grab of startup header lines from D node
     d_host = env.get("SSH_D") or env.get("D")
     if not d_host:
         return None
@@ -252,12 +410,15 @@ def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, al
     if allow_prompt:
         try:
             import getpass
-            pw = os.environ.get("SUDO_PASS") or getpass.getpass(f"Enter sudo password for {d_host} (one-time D HBM plan fetch): ")
-            sudo_cmd = f"sudo -k -S -p '' head -n 4000 {shlex.quote(remote_dlog)} | grep -E {shlex.quote(pattern)} || true"
-            ssh_p = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", d_host, sudo_cmd]
-            if os.geteuid() == 0 and sudo_user and sudo_user != "root":
-                ssh_p = ["su", "-s", "/bin/bash", sudo_user, "-c", " ".join(shlex.quote(a) for a in ssh_p)]
-            proc = subprocess.run(ssh_p, input=pw + "\n", capture_output=True, text=True, timeout=10)
+            pw = os.environ.get("SUDO_PASS") or getpass.getpass(f"Enter sudo password for D ({d_host}) to read exact HBM plan: ")
+            cmd_pw = (
+                f"f={shlex.quote(remote_dlog)}; "
+                f"sudo -k -S -p '' -- bash -c 'head -n 4000 \"$1\" | grep -E \"$2\" || true' _ \"$f\" {shlex.quote(pattern)}"
+            )
+            proc = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", d_host, cmd_pw],
+                input=pw + "\n", capture_output=True, text=True, timeout=10,
+            )
             if proc.returncode == 0 and proc.stdout.strip():
                 parsed = parse_dlog_plan(proc.stdout, env)
                 if parsed:
@@ -271,49 +432,65 @@ def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, al
     return None
 
 
-def resolve_run_dir(explicit: str | None):
-    if explicit:
-        p = Path(explicit)
-        if (p / "perf/p1").is_dir():
-            return str(p / "perf/p1")
-        if (p / "p1").is_dir():
-            return str(p / "p1")
-        return str(p)
-    cands = sorted(glob.glob("runs/*/*/*/p1"), key=os.path.getmtime)
-    return cands[-1] if cands else None
+def compute_spark_buckets(samples_xy: list[tuple[float, float]], t_lo: float, t_hi: float, n_bins: int) -> list[float]:
+    if not samples_xy or t_hi <= t_lo or n_bins <= 0:
+        return []
+    span = t_hi - t_lo
+    bins = [0.0] * n_bins
+    for ts, val in samples_xy:
+        if t_lo <= ts <= t_hi:
+            idx = min(n_bins - 1, int((ts - t_lo) / span * n_bins))
+            bins[idx] += val
+    bin_s = span / n_bins
+    return [b / bin_s for b in bins]
 
 
-def render(args, dlog_cache: dict) -> str:
+def fmt_lat(v: float | None, spec: str) -> str:
+    return "-" if v is None else format(v, spec)
+
+
+def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[str, dict, str | None, bool]:
     env = load_env()
-    d = resolve_run_dir(args.run_dir)
-    lines = [f"=== {time.strftime('%Y-%m-%d %H:%M:%S')}  (每 {args.interval:g}s 刷新，Ctrl+C 退出) ==="]
+    d = latest_run(args.run_dir)
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    term_w = args.width if args.width > 0 else shutil.get_terminal_size((122, 40)).columns
+    W = max(112, min(136, term_w))
+    gap = 2
+    lw = (W - gap) // 2
+    rw = W - gap - lw
 
-    checks = []
-    d_status = "DOWN"
-    p_status = {}
-    for k in ("P1", "P2", "P3", "P4"):
-        ip = env.get(k, "")
-        if ip:
-            st = check_http(f"http://{ip}:8100/health")
-            p_status[k] = st
-            checks.append(f"{k}({ip}):{st}")
-    d1_ip = env.get("D") or env.get("D1") or ""
-    d2_ip = env.get("D2") or ""
-    if d1_ip:
-        d_status = check_http(f"http://{d1_ip}:8200/health")
-        lbl = "D1" if d2_ip else "D"
-        checks.append(f"{lbl}({d1_ip}):{d_status}")
-    if d2_ip:
-        d2_status = check_http(f"http://{d2_ip}:8200/health")
-        checks.append(f"D2({d2_ip}):{d2_status}")
-    if env.get("P1"):
-        p1_ip = env["P1"]
-        checks.append(f"Proxy:{check_http(f'http://{p1_ip}:8300/healthcheck')}")
-    lines.append("引擎状态: " + " | ".join(checks))
+    is_finished = False
+    if d and os.path.isdir(d):
+        is_finished = any(
+            os.path.isfile(os.path.join(d, rel))
+            for rel in ("after.json", "agentx-client/summary.json", "finite-client/summary.json")
+        )
+
+    # Probe HTTP health in parallel (skip slow probes on already-finished offline runs)
+    http_targets = []
+    if not (is_finished and args.once):
+        for k in ("P1", "P2", "P3", "P4"):
+            if env.get(k):
+                http_targets.append((k, f"http://{env[k]}:8100/health"))
+        d1_ip = env.get("D") or env.get("D1") or ""
+        d2_ip = env.get("D2") or ""
+        if d1_ip:
+            http_targets.append(("D1", f"http://{d1_ip}:8200/health"))
+        if d2_ip:
+            http_targets.append(("D2", f"http://{d2_ip}:8200/health"))
+        if env.get("P1"):
+            http_targets.append(("Prx", f"http://{env['P1']}:8300/healthcheck"))
+    health = check_all_http(http_targets)
+    d_status = health.get("D1", "DOWN")
+    p_status = {k: health.get(k, "DOWN") for k in ("P1", "P2", "P3", "P4") if env.get(k)}
 
     if not d or not os.path.isdir(d):
-        lines.append("当前目录: 暂无 runs/*/*/*/p1")
-        return "\n".join(lines)
+        hdr = render_box(
+            "◆ 910C PD-OFFLOAD MONITOR",
+            [f"{BG_YELLOW} IDLE {RST}  No active run directory found under runs/*/*/*/p1"],
+            W, right_title=now_str, border_color=CYAN, title_color=CYAN_B,
+        )
+        return "\n".join(hdr), {"timestamp": now_str, "run_dir": None, "status": "IDLE"}, None, False
 
     parts = Path(d).parts
     case_name = parts[-4] if len(parts) >= 4 else "?"
@@ -338,39 +515,54 @@ def render(args, dlog_cache: dict) -> str:
             k, v = line.split("=", 1)
             run_env[k.strip()] = v.strip().strip('"').strip("'")
 
-    if params:
-        p_dp = int(params.get("p_dp", 1))
-        d_dp = int(params.get("d_dp", 1))
-    else:
-        p_dp = int(run_env.get("P_DP") or 1)
-        d_dp = int(run_env.get("D_DP") or 1)
+    p_dp = int(params.get("p_dp", run_env.get("P_DP") or 1))
+    d_dp = int(params.get("d_dp", run_env.get("D_DP") or 1))
     p_cnt = int(params.get("p_count") or sum(1 for k in ("P1", "P2", "P3", "P4") if run_env.get(k)))
-    d_cnt = int(params.get("d_count") or sum(1 for k in ("D", "D2") if (run_env.get(k) or (k == "D" and run_env.get("D1")))))
-    d_cnt = max(1, d_cnt)
+    d_cnt = max(1, int(params.get("d_count") or sum(1 for k in ("D", "D2") if (run_env.get(k) or (k == "D" and run_env.get("D1"))))))
     q_ds, q_sp, q_ps = lookup_case_quota(case_name)
     p_store_cfg = int(params.get("ps") if "ps" in params else (q_ps if q_ps is not None else int(run_env.get("P_STORE") or 64)))
     d_store_cfg = int(params.get("ds") if "ds" in params else (q_ds if q_ds is not None else 0))
     sparse_cfg = int(params.get("sparse") if "sparse" in params else (q_sp if q_sp is not None else 192))
-    topo_str = f"{p_cnt}P[DP{p_dp}xTP{16 // p_dp}]+{d_cnt}D[DP{d_dp}xTP{16 // d_dp}]"
-    lines.append(f"当前运行: 组别={case_name}  trial={trial_name}  阶段={phase}  拓扑={topo_str}  ({d})")
+    topo_str = f"{p_cnt}P[DP{p_dp}×TP{16 // p_dp}]+{d_cnt}D[DP{d_dp}×TP{16 // d_dp}]"
 
-    # Events (client progress, throughput, latency percentiles, inflight BS, errors)
+    # Fetch D d.log startup plan (cached in memory; checks local files first)
+    dlog_info = None
+    if not args.no_dlog:
+        cached = dlog_cache.get(d)
+        if cached is not None:
+            dlog_info = cached if isinstance(cached, dict) else None
+        else:
+            allow_ssh = (d_status == "200") or args.fetch_dlog or (args.once and not is_finished)
+            res = try_fetch_dlog_header(d, env, allow_ssh=allow_ssh, allow_prompt=args.fetch_dlog)
+            if res is not None or allow_ssh:
+                dlog_cache[d] = res if res is not None else False
+            dlog_info = res
+
+    # Parse client events
     ev_w2 = os.path.join(d, "finite-client", "events.jsonl")
     ev_ax = os.path.join(d, "agentx-client", "events.jsonl")
     ev = ev_w2 if os.path.exists(ev_w2) else (ev_ax if os.path.exists(ev_ax) else None)
-    t0 = None
-    in_tok = out_tok = sent_in_tok = inflight = 0
+    is_w2 = (ev == ev_w2)
+
+    t0 = last_end = None
+    sent = done = err = cancelled = inflight = peak_inflight = 0
+    in_tok = out_tok = sent_in_tok = 0
+    reused_turns = reused_tok = captured_tok = 0
+    main_done = sub_done = 0
+    tok_src_counts: dict[str, int] = {}
+    match_counts: dict[str, int] = {}
+    roots_started_set: set[str] = set()
+    ev_parent_by_http: dict[str, str] = {}
+    ttfts, tpots, e2es = [], [], []
+    done_samples = []  # (end_unix, pt, ct, ttft, tpot)
     recent_errors = []
+
     if ev:
-        sent = done = err = cancelled = 0
-        reused_turns = reused_tok = captured_tok = 0
-        tok_src_counts = {}
-        cur_inflight = peak_inflight = 0
-        ttfts, tpots, e2es = [], [], []
-        done_samples = []  # (end_unix, prompt_tokens, completion_tokens)
-        last_end = None
+        cur_inflight = 0
         with open(ev, encoding="utf-8", errors="ignore") as f:
             for raw in f:
+                if not raw.endswith("\n"):
+                    continue
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -388,9 +580,18 @@ def render(args, dlog_cache: dict) -> str:
                     wt = r.get("wall_time")
                     if t0 is None and wt is not None:
                         t0 = float(wt)
+                    rid_root = r.get("root_id")
+                    if rid_root:
+                        roots_started_set.add(rid_root)
+                    if r.get("http_request_id") and r.get("parent_http_request_id"):
+                        ev_parent_by_http[r["http_request_id"]] = r["parent_http_request_id"]
                 elif e == "done":
                     done += 1
                     cur_inflight = max(0, cur_inflight - 1)
+                    if r.get("branch", "main") == "main":
+                        main_done += 1
+                    else:
+                        sub_done += 1
                     u = r.get("usage") or {}
                     pt = int(u.get("prompt_tokens") or 0)
                     ct = int(u.get("completion_tokens") or 0)
@@ -404,15 +605,20 @@ def render(args, dlog_cache: dict) -> str:
                     tsrc = r.get("token_id_source")
                     if tsrc:
                         tok_src_counts[tsrc] = tok_src_counts.get(tsrc, 0) + 1
+                    mk = r.get("reuse_match_kind")
+                    if mk:
+                        match_counts[mk] = match_counts.get(mk, 0) + 1
                     eu = r.get("end_unix") or r.get("wall_time")
+                    tf = float(r["ttft_s"]) if r.get("ttft_s") is not None else None
+                    tp = float(r["tpot_ms"]) if r.get("tpot_ms") is not None else None
                     if eu is not None:
                         eu = float(eu)
                         last_end = max(last_end, eu) if last_end is not None else eu
-                        done_samples.append((eu, pt, ct))
-                    if r.get("ttft_s") is not None:
-                        ttfts.append(float(r["ttft_s"]))
-                    if r.get("tpot_ms") is not None:
-                        tpots.append(float(r["tpot_ms"]))
+                        done_samples.append((eu, pt, ct, tf, tp))
+                    if tf is not None:
+                        ttfts.append(tf)
+                    if tp is not None:
+                        tpots.append(tp)
                     lat = r.get("latency_s")
                     if lat is None and r.get("start_unix") is not None and r.get("end_unix") is not None:
                         lat = float(r["end_unix"]) - float(r["start_unix"])
@@ -425,75 +631,73 @@ def render(args, dlog_cache: dict) -> str:
                 elif e == "cancelled":
                     cancelled += 1
                     cur_inflight = max(0, cur_inflight - 1)
-
         inflight = max(0, sent - done - err - cancelled)
-        now_ref = time.time() if inflight > 0 else (last_end if last_end is not None else time.time())
-        elapsed = max(1e-6, now_ref - t0) if t0 is not None else 0.0
-        out_tps = out_tok / elapsed if elapsed > 0 else 0.0
-        in_tps = in_tok / elapsed if elapsed > 0 else 0.0
-        req_s = done / elapsed if elapsed > 0 else 0.0
 
-        # Recent 60s steady-state output throughput
-        win_s = min(60.0, elapsed) if elapsed > 0 else 0.0
-        win_cut = now_ref - 60.0
-        win_out = sum(ct for eu, _, ct in done_samples if eu >= win_cut)
-        recent_tps = (win_out / win_s) if win_s >= 1.0 else 0.0
+    # Check summary.json for completed roots & snapshot tags
+    roots_done_cnt = None
+    roots_started_cnt = len(roots_started_set)
+    snaps_done = []
+    if not is_w2:
+        cdir = Path(d) / "agentx-client"
+        if cdir.is_dir():
+            for sp in sorted(cdir.glob("snapshot_*s.json")):
+                snaps_done.append(sp.stem.replace("snapshot_", ""))
+            s_path = cdir / "summary.json"
+            if s_path.is_file():
+                so = json.loads(s_path.read_text(encoding="utf-8"))
+                roots_done_cnt = so.get("roots_completed")
+                roots_started_cnt = so.get("roots_started", roots_started_cnt)
 
-        err_pct = (100.0 * err / max(1, done + err)) if err > 0 else 0.0
-        err_s = f"{err} ({err_pct:.2f}%)" if err > 0 else "0"
-        if ev == ev_w2:
-            pct = 100.0 * done / 985.0
-            eta = f"  预计剩余 {fmt_dur(elapsed * (985 - done) / done)}" if done > 5 else ""
-            lines.append(f"W2 进度 : {done}/985 ({pct:.1f}%) | 在途 {inflight} (峰 {peak_inflight}) | 失败 {err_s} | 已跑 {fmt_dur(elapsed)}{eta}")
-        else:
-            dur_cfg = float(params.get("duration_s") or 0)
-            dur_s = f" / {fmt_dur(dur_cfg)} ({min(100.0, 100.0 * elapsed / dur_cfg):.1f}%)" if dur_cfg > 0 else ""
-            lines.append(f"AgentX  : 已完成 {done} | 在途 {inflight} (峰 {peak_inflight}) | 失败 {err_s} | 已跑 {fmt_dur(elapsed)}{dur_s}")
-            if params.get("reuse_decoded_tokens") or reused_tok > 0 or tok_src_counts:
-                pol = params.get("reuse_policy", "preserve")
-                osc = params.get("out_scale", 1.0)
-                turn_pct = (100.0 * reused_turns / done) if done > 0 else 0.0
-                tok_pct = (100.0 * reused_tok / captured_tok) if captured_tok > 0 else 0.0
-                src_s = ",".join(f"{k}={v}" for k, v in sorted(tok_src_counts.items())) or "-"
-                lines.append(
-                    f"Thinking: 闭环解码复用({pol}, scale={osc:g}) | 复用轮次 {reused_turns}/{done} ({turn_pct:.1f}%) | "
-                    f"复用解码 {fmt_num(reused_tok)} tok ({tok_pct:.1f}% of out) | 来源 {src_s}"
-                )
+    dur_cfg = float(params.get("duration_s") or 0)
+    now_ref = time.time() if (inflight > 0 and not is_finished) else (last_end if last_end is not None else time.time())
+    elapsed = max(1e-6, now_ref - t0) if t0 is not None else 0.0
+    out_tps = out_tok / elapsed if elapsed > 0 else 0.0
+    in_tps = in_tok / elapsed if elapsed > 0 else 0.0
+    req_s = done / elapsed if elapsed > 0 else 0.0
 
-        avg_in = fmt_num(in_tok / done) if done > 0 else "-"
-        avg_out = fmt_num(out_tok / done) if done > 0 else "-"
-        lines.append(
-            f"吞吐率  : 输出 {out_tps:.2f} tok/s (近60s {recent_tps:.2f}) | 输入 {fmt_num(in_tps)} tok/s | "
-            f"{req_s:.2f} req/s | 均长 in={avg_in} out={avg_out}"
-        )
-        lines.append(f"TTFT(s) : {fmt_p(ttfts, 's', 2)}")
-        lines.append(f"TPOT(ms): {fmt_p(tpots, 'ms', 2)}")
-        lines.append(f"E2E (s) : {fmt_p(e2es, 's', 2)}")
+    # Last 60s window metrics
+    win_s = min(60.0, elapsed) if elapsed > 0 else 0.0
+    win_cut = now_ref - 60.0
+    win_recs = [x for x in done_samples if x[0] >= win_cut]
+    recent_out_tps = (sum(x[2] for x in win_recs) / win_s) if win_s >= 1.0 else 0.0
+    recent_in_tps = (sum(x[1] for x in win_recs) / win_s) if win_s >= 1.0 else 0.0
+    win_ttft = dist_summary([x[3] for x in win_recs if x[3] is not None])
+    win_tpot = dist_summary([x[4] for x in win_recs if x[4] is not None])
+
+    ttft_st = dist_summary(ttfts)
+    tpot_st = dist_summary(tpots)
+    e2e_st = dist_summary(e2es)
+
+    # Sparkline for output tok/s (last 10 min or full elapsed, 14 bins)
+    spark_out_vals = []
+    if done_samples and t0 is not None:
+        sp_lo = max(t0, now_ref - max(120.0, min(600.0, elapsed)))
+        spark_out_vals = compute_spark_buckets([(x[0], x[2]) for x in done_samples], sp_lo, now_ref, 14)
+
+    # Status pill
+    if is_finished:
+        status_pill = f"{BG_CYAN} ■ DONE    {RST}"
+        status_name = "DONE"
+    elif ev and dur_cfg > 0 and elapsed >= dur_cfg and inflight > 0:
+        status_pill = f"{BG_YELLOW} ● DRAIN   {RST}"
+        status_name = "DRAIN"
+    elif ev and (done > 0 or inflight > 0):
+        status_pill = f"{BG_GREEN} ● RUNNING {RST}"
+        status_name = "RUNNING"
     else:
-        if phase == "cal":
-            lines.append("当前状态: cal 校准阶段（等待引擎就绪或发送 P→D 探针）")
-        else:
-            lines.append(f"当前状态: {phase} 阶段等待启动中（模型加载 / 图编译 / 等待 Store 段注册）")
+        status_pill = f"{BG_YELLOW} ● STARTUP {RST}"
+        status_name = "STARTUP"
 
-    # Fetch D d.log startup plan once per run (cached in memory; always check local files first)
-    dlog_info = None
-    if not args.no_dlog:
-        cached = dlog_cache.get(d)
-        if cached is not None:
-            dlog_info = cached if isinstance(cached, dict) else None
-        else:
-            allow_ssh = (d_status == "200") or args.fetch_dlog or args.once
-            res = try_fetch_dlog_header(d, env, allow_ssh=allow_ssh, allow_prompt=args.fetch_dlog)
-            if res is not None or allow_ssh:
-                dlog_cache[d] = res if res is not None else False
-            dlog_info = res
-
-    # Telemetry (metrics.jsonl + before.json)
+    # Parse telemetry (metrics.jsonl + before.json)
+    samples = []
+    first = None
+    m = None
     mp = os.path.join(d, "metrics.jsonl")
     if os.path.exists(mp):
-        samples = []
         with open(mp, encoding="utf-8", errors="ignore") as f:
             for raw in f:
+                if not raw.endswith("\n"):
+                    continue
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -501,253 +705,636 @@ def render(args, dlog_cache: dict) -> str:
                     samples.append(json.loads(raw))
                 except Exception:
                     continue
-        if samples:
-            bp = os.path.join(d, "before.json")
-            first = samples[0]
-            if os.path.exists(bp):
-                try:
-                    first = json.loads(open(bp, encoding="utf-8").read())
-                except Exception:
-                    pass
-            m = samples[-1]
-            ps = [k for k in ("P1", "P2", "P3", "P4") if k in m]
-            ds_roles = [k for k in ("D", "D2") if k in m] or (["D"] if "D" in m else [])
-            d_cnt_eff = max(1, len(ds_roles))
+    if samples:
+        bp = os.path.join(d, "before.json")
+        first = samples[0]
+        if os.path.exists(bp):
+            try:
+                first = json.loads(open(bp, encoding="utf-8").read())
+            except Exception:
+                pass
+        m = samples[-1]
 
-            # Active window samples (after t0 if available)
-            active = [s for s in samples if t0 is None or s.get("time", 0) >= t0] or samples
-            p_run_hist = [sum(float(s[p].get("running", 0)) for p in ps if p in s) for s in active]
-            d_run_hist = [sum(float(s[dr].get("running", 0)) for dr in ds_roles if dr in s) for s in active]
-            d_kv_hist = [
-                sum(float(s[dr].get("kv_usage", 0)) for dr in ds_roles if dr in s) / d_cnt_eff
-                for s in active
-            ]
-            p_run_mean = sum(p_run_hist) / len(p_run_hist) if p_run_hist else 0.0
-            d_run_mean = sum(d_run_hist) / len(d_run_hist) if d_run_hist else 0.0
-            d_run_peak = max(d_run_hist) if d_run_hist else 0.0
-            d_kv_mean = sum(d_kv_hist) / len(d_kv_hist) if d_kv_hist else 0.0
-            d_kv_peak = max(d_kv_hist) if d_kv_hist else 0.0
+    # Parse Scheme-1 per-tag DRAM KV page hit log on P1
+    dhp = os.path.join(d, "logs", "d-dram-hits.jsonl")
+    dram_hits = None
+    if os.path.exists(dhp):
+        hit_rows = []
+        with open(dhp, encoding="utf-8") as df:
+            for raw in df:
+                if not raw.endswith("\n"):
+                    continue
+                s = raw.strip()
+                if s:
+                    hit_rows.append(json.loads(s))
+        if hit_rows:
+            n_req = len(hit_rows)
+            n_dram_hit = n_dec_hit = 0
+            tot_ptok = tot_htok = tot_hpg = tot_dpg = 0
+            by_tag_raw: dict[str, dict] = {}
+            tag_by_http: dict[str, str] = {}
+            for rec in hit_rows:
+                hid = rec["http"]
+                if hid is not None:
+                    tag_by_http[hid] = rec["tag"]
+            same_tag = same_dec = diff_tag = 0
+            for rec in hit_rows:
+                tag = rec["tag"]
+                ptok = int(rec["prompt_tokens"])
+                htok = int(rec["local_hit_tokens"])
+                hpg = int(rec["local_hit_pages"])
+                dpg = int(rec["decode_hit_pages"])
+                tot_ptok += ptok
+                tot_htok += htok
+                tot_hpg += hpg
+                tot_dpg += dpg
+                if hpg > 0:
+                    n_dram_hit += 1
+                if dpg > 0:
+                    n_dec_hit += 1
+                bt = by_tag_raw.get(tag)
+                if bt is None:
+                    bt = {
+                        "requests": 0,
+                        "dram_hit_requests": 0,
+                        "decode_hit_requests": 0,
+                        "prompt_tokens": 0,
+                        "local_hit_tokens": 0,
+                        "local_hit_pages": 0,
+                        "decode_hit_pages": 0,
+                    }
+                    by_tag_raw[tag] = bt
+                bt["requests"] += 1
+                bt["prompt_tokens"] += ptok
+                bt["local_hit_tokens"] += htok
+                bt["local_hit_pages"] += hpg
+                bt["decode_hit_pages"] += dpg
+                if hpg > 0:
+                    bt["dram_hit_requests"] += 1
+                if dpg > 0:
+                    bt["decode_hit_requests"] += 1
+                hid = rec["http"]
+                if hid is not None and hid in ev_parent_by_http:
+                    prev_t = tag_by_http.get(ev_parent_by_http[hid])
+                    if prev_t is not None:
+                        if prev_t == tag:
+                            same_tag += 1
+                            if dpg > 0:
+                                same_dec += 1
+                        else:
+                            diff_tag += 1
+            by_tag = {}
+            for tag in sorted(by_tag_raw):
+                bt = by_tag_raw[tag]
+                cnt = bt["requests"]
+                by_tag[tag] = {
+                    **bt,
+                    "dram_hit_req_pct": round(100.0 * bt["dram_hit_requests"] / cnt, 2),
+                    "decode_hit_req_pct": round(100.0 * bt["decode_hit_requests"] / cnt, 2),
+                    "avg_hit_pages": round(bt["local_hit_pages"] / cnt, 2),
+                    "avg_decode_pages": round(bt["decode_hit_pages"] / cnt, 2),
+                    "token_hit_pct": round((100.0 * bt["local_hit_tokens"] / bt["prompt_tokens"]) if bt["prompt_tokens"] else 0.0, 2),
+                }
+            dram_hits = {
+                "requests": n_req,
+                "dram_hit_requests": n_dram_hit,
+                "dram_hit_req_pct": 100.0 * n_dram_hit / n_req,
+                "decode_hit_requests": n_dec_hit,
+                "decode_hit_req_pct": 100.0 * n_dec_hit / n_req,
+                "prompt_tokens": tot_ptok,
+                "local_hit_tokens": tot_htok,
+                "token_hit_pct": (100.0 * tot_htok / tot_ptok) if tot_ptok else 0.0,
+                "avg_hit_pages": tot_hpg / n_req,
+                "avg_decode_pages": tot_dpg / n_req,
+                "avg_decode_pages_when_hit": (tot_dpg / n_dec_hit) if n_dec_hit else 0.0,
+                "tags_count": len(by_tag),
+                "followup_same_tag": same_tag,
+                "followup_same_tag_decode_hit": same_dec,
+                "followup_diff_tag": diff_tag,
+                "by_tag": by_tag,
+            }
 
-            # P running / waiting / HBM KV%
-            has_p_run = any("running" in m[p] for p in ps)
-            pq = " ".join(f"{p}={int(m[p].get('waiting', 0))}" for p in ps)
-            pq_tot = sum(int(m[p].get("waiting", 0)) for p in ps)
-            has_p_kv = any("kv_usage" in m[p] for p in ps)
-            pkv_s = (
-                " | P-KV(" + " ".join(f"{p}={100.0 * float(m[p].get('kv_usage', 0)):.1f}%" for p in ps) + ")"
-                if has_p_kv else ""
+    # --- Header Box ---
+    chk_tok = int(params.get("p_max_num_batched_tokens") or run_env.get("P_MAX_NUM_BATCHED_TOKENS") or 4096)
+    apc_on = "ON" if int(params.get("p_prefix_cache", run_env.get("P_PREFIX_CACHE", 1))) else "OFF"
+    idx_dt = params.get("indexer_kv_dtype") or (dlog_info.get("indexer_kv_dtype") if dlog_info else None) or run_env.get("INDEXER_KV_DTYPE") or "bf16"
+    wm_val = dlog_info.get("watermark") if dlog_info else None
+    wm_s = f"wm={wm_val:g}" if wm_val is not None else "wm=-"
+    trial_short = trial_name[7:] if trial_name.startswith("agentx_") else trial_name
+    phase_tag = f" {DIM}({phase}){RST}" if phase != "perf" else ""
+    meta_cfg = f"{CYAN}{topo_str}{RST} {DIM}B=128 chk={chk_tok} apc={apc_on} idx={idx_dt} {wm_s}{RST}"
+    hdr_l1 = f"{status_pill} {WHITE_B}{case_name}/{trial_short}{RST}{phase_tag} {meta_cfg}"
+
+    if is_w2:
+        prog_frac = min(1.0, done / 985.0)
+        el_s = f"W2 {done}/985 {fmt_dur(elapsed)}"
+    elif dur_cfg > 0:
+        prog_frac = min(1.0, elapsed / dur_cfg)
+        el_s = f"Elapsed {WHITE_B}{fmt_dur(elapsed)}{RST}{DIM}/{fmt_dur(dur_cfg)}{RST}"
+    else:
+        prog_frac = 0.0
+        el_s = f"Elapsed {WHITE_B}{fmt_dur(elapsed)}{RST}"
+    snap_tag = f"snaps:{','.join(snaps_done)}" if snaps_done else (f"snaps:{params.get('snapshot_secs')}" if params.get("snapshot_secs") else "")
+    health_bits = []
+    for k, _ in http_targets:
+        st = health[k]
+        dot = f"{GREEN}●{RST}" if st == "200" else f"{RED}●{RST}"
+        health_bits.append(f"{GRAY}{k}{RST}{dot}")
+    health_s = " ".join(health_bits) if health_bits else f"{DIM}(offline snapshot){RST}"
+    hdr_l2 = f"{el_s}  {bar(prog_frac, 22, CYAN)} {CYAN_B}{100.0 * prog_frac:5.1f}%{RST}  {GREEN}{snap_tag}{RST}   {health_s}"
+    header_box = render_box("◆ 910C PD-OFFLOAD MONITOR", [hdr_l1, hdr_l2], W, right_title=now_str, border_color=CYAN, title_color=CYAN_B)
+
+    # --- Row 1 Left: Throughput & Preserved Thinking (6 lines) ---
+    avg_in_s = fmt_num(in_tok / done) if done else "-"
+    avg_out_s = fmt_num(out_tok / done) if done else "-"
+    err_s = f"{RED_B}{err}{RST}" if err > 0 else f"{GREEN}0{RST}"
+    turn_pct = (100.0 * reused_turns / done) if done else 0.0
+    reuse_pct = (100.0 * reused_tok / captured_tok) if captured_tok else 0.0
+    exact_ok = bool(tok_src_counts) and set(tok_src_counts.keys()) == {"vllm_return_token_ids"}
+    if params.get("reuse_decoded_tokens") or reused_tok > 0 or tok_src_counts:
+        badge = f"{GREEN}exact_ids ✓{RST}" if exact_ok else f"{YELLOW}{','.join(sorted(tok_src_counts)) or params.get('reuse_policy', 'on')}{RST}"
+        think_line = f"{GRAY}Think   {RST} reuse={WHITE_B}{fmt_num(reused_tok)}{RST} {DIM}({reuse_pct:.1f}%){RST}  turns={CYAN}{turn_pct:.0f}%{RST}  {badge}"
+    else:
+        think_line = f"{GRAY}Think   {RST} {DIM}closed-loop reuse OFF{RST}"
+    rt_s = f"{roots_done_cnt}/{roots_started_cnt}" if roots_done_cnt is not None else f"-/{roots_started_cnt}"
+    n_app = match_counts.get("spec_append", 0) + match_counts.get("fit_reuse", 0) + match_counts.get("preserve_reuse", 0)
+    n_trm = match_counts.get("spec_trim_delta", 0)
+    n_fr = match_counts.get("fresh", 0)
+    n_rw = match_counts.get("spec_rewind", 0)
+    left1_rows = [
+        f"{GRAY}Output  {RST} {GREEN_B}{out_tps:7.1f}{RST} {DIM}tok/s{RST}  {GRAY}60s{RST} {WHITE_B}{recent_out_tps:7.1f}{RST}  {sparkline(spark_out_vals, 14, GREEN)}",
+        f"{GRAY}Input   {RST} {CYAN}{fmt_num(in_tps):>7}{RST} {DIM}tok/s{RST}  {GRAY}60s{RST} {WHITE}{fmt_num(recent_in_tps):>7}{RST}  {GRAY}qps{RST} {WHITE}{req_s:.2f}{RST}",
+        f"{GRAY}Avg Len {RST} in={WHITE}{avg_in_s}{RST}  out={WHITE}{avg_out_s}{RST}  tot {DIM}{fmt_num(in_tok)}/{fmt_num(out_tok)}{RST}",
+        f"{GRAY}Request {RST} ok={WHITE_B}{done:,}{RST} {DIM}(m{main_done}/s{sub_done}){RST}  inf={CYAN_B}{inflight}{RST}{DIM}(pk{peak_inflight}){RST}  err={err_s}",
+        think_line,
+        f"{GRAY}Lineage {RST} rt={WHITE}{rt_s}{RST}  app={GREEN}{n_app}{RST} trm={YELLOW}{n_trm}{RST} fr={CYAN}{n_fr}{RST} rw={PURPLE}{n_rw}{RST}",
+    ]
+    left1_box = render_box("Throughput & Preserved Thinking", left1_rows, lw, right_title="done-based")
+
+    # --- Telemetry-derived values for Row 1 Right, Row 2, Row 3 ---
+    ps = [k for k in ("P1", "P2", "P3", "P4") if m and k in m]
+    ds_roles = ([k for k in ("D", "D2") if k in m] or (["D"] if "D" in m else [])) if m else []
+    d_cnt_eff = max(1, len(ds_roles)) if ds_roles else d_cnt
+    telem_age_s = max(0, int(time.time() - float(m["time"]))) if (m and "time" in m and not is_finished) else 0
+
+    # Prefix hit rate (overall + last 60s + sparkline)
+    p_hit_pct = p_loc_pct = p_ext_pct = p_hit_60s = None
+    per_p_hit_items = []
+    spark_hit_vals = []
+    p_hit_tot_tok = p_q_tot_tok = 0.0
+
+    if m and first and ps:
+        q_local = sum(max(0.0, m[p]["query"] - first[p]["query"]) for p in ps if p in first)
+        q_ext = sum(max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0)) for p in ps if p in first)
+        lh = sum(max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) for p in ps if p in first)
+        eh = sum(max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"]) for p in ps if p in first)
+        if q_local > 0 or q_ext > 0:
+            q_tot = 0.0
+            for p in ps:
+                if p in first:
+                    ql = max(0.0, m[p]["query"] - first[p]["query"])
+                    qe = max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0))
+                    qp = ql if ql > 0 else qe
+                    q_tot += qp
+                    hp = max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) + max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"])
+                    per_p_hit_items.append(f"{p}:{min(100.0, 100.0 * hp / qp):.0f}" if qp > 0 else f"{p}:-")
+            if q_tot > 0:
+                p_hit_pct = min(100.0, 100.0 * (lh + eh) / q_tot)
+                p_loc_pct = min(100.0, 100.0 * lh / q_tot)
+                p_ext_pct = min(100.0, 100.0 * eh / q_tot)
+                p_hit_tot_tok = lh + eh
+                p_q_tot_tok = q_tot
+        elif eh > 0:
+            denom = max(eh, float(sent_in_tok or in_tok))
+            if denom > 0:
+                p_hit_pct = p_ext_pct = min(100.0, 100.0 * eh / denom)
+                p_loc_pct = 0.0
+                p_hit_tot_tok = eh
+                p_q_tot_tok = denom
+
+        # 60s window prefix hit & sparkline from metrics.jsonl intervals
+        ref_t = float(m["time"])
+        s60 = next((s for s in reversed(samples) if float(s["time"]) <= ref_t - 60.0), first)
+        q60 = sum(max(0.0, m[p]["query"] - s60[p]["query"]) or max(0.0, m[p].get("ext_query", 0.0) - s60[p].get("ext_query", 0.0)) for p in ps if p in s60)
+        h60 = sum(max(0.0, m[p]["local_hit"] - s60[p]["local_hit"]) + max(0.0, m[p]["ext_hit"] - s60[p]["ext_hit"]) for p in ps if p in s60)
+        if q60 > 0:
+            p_hit_60s = min(100.0, 100.0 * h60 / q60)
+
+        # Build 14-point sparkline of interval hit rates
+        tail_s = samples[-min(len(samples), 140):]
+        if len(tail_s) >= 2:
+            step = max(1, (len(tail_s) - 1) // 14)
+            for idx_s in range(0, len(tail_s) - 1, step):
+                a, b = tail_s[idx_s], tail_s[min(len(tail_s) - 1, idx_s + step)]
+                dq = sum(max(0.0, b[p]["query"] - a[p]["query"]) or max(0.0, b[p].get("ext_query", 0.0) - a[p].get("ext_query", 0.0)) for p in ps if p in a and p in b)
+                dh = sum(max(0.0, b[p]["local_hit"] - a[p]["local_hit"]) + max(0.0, b[p]["ext_hit"] - a[p]["ext_hit"]) for p in ps if p in a and p in b)
+                if dq > 0:
+                    spark_hit_vals.append(min(100.0, 100.0 * dh / dq))
+
+    # --- Row 1 Right: Latency & Prefix Hit Rate (6 lines) ---
+    hit_s = f"{GREEN_B}{p_hit_pct:6.2f}%{RST}" if p_hit_pct is not None else f"{DIM}     -%{RST}"
+    hit60_s = f"{WHITE_B}{p_hit_60s:6.2f}%{RST}" if p_hit_60s is not None else f"{DIM}     -%{RST}"
+    if p_hit_pct is not None:
+        split_s = f"loc={CYAN}{p_loc_pct:.1f}%{RST} ext={PURPLE}{p_ext_pct:.1f}%{RST} {DIM}{' '.join(per_p_hit_items[:4])}{RST}"
+    else:
+        split_s = f"{DIM}waiting for prefix cache counters...{RST}"
+    ttft_60_s = f"{win_ttft['mean']:.1f}/{win_ttft['p95']:.1f}" if win_ttft["mean"] is not None else "-"
+    tpot_60_s = f"{win_tpot['mean']:.1f}/{win_tpot['p95']:.1f}" if win_tpot["mean"] is not None else "-"
+    right1_rows = [
+        f"{GRAY}Prefix  {RST} {hit_s}  {GRAY}60s{RST} {hit60_s}  {sparkline(spark_hit_vals, 14, CYAN)}",
+        f"{GRAY}Split   {RST} {split_s}",
+        f"{DIM}{'Metric':<8} {'Mean':>6} {'P50':>6} {'P90':>6} {'P95':>6} {'P99':>6}  {'60s':>9}{RST}",
+        f"{CYAN}TTFT(s) {RST} {WHITE}{fmt_lat(ttft_st['mean'], '6.2f')}{RST} {WHITE_B}{fmt_lat(ttft_st['p50'], '6.2f')}{RST} {WHITE}{fmt_lat(ttft_st['p90'], '6.2f')}{RST} {YELLOW}{fmt_lat(ttft_st['p95'], '6.2f')}{RST} {RED}{fmt_lat(ttft_st['p99'], '6.2f')}{RST}  {DIM}{ttft_60_s:>9}{RST}",
+        f"{PURPLE}TPOT(ms){RST} {WHITE}{fmt_lat(tpot_st['mean'], '6.1f')}{RST} {WHITE_B}{fmt_lat(tpot_st['p50'], '6.1f')}{RST} {WHITE}{fmt_lat(tpot_st['p90'], '6.1f')}{RST} {YELLOW}{fmt_lat(tpot_st['p95'], '6.1f')}{RST} {WHITE}{fmt_lat(tpot_st['p99'], '6.1f')}{RST}  {DIM}{tpot_60_s:>9}{RST}",
+        f"{GRAY}E2E (s) {RST} {WHITE}{fmt_lat(e2e_st['mean'], '6.1f')}{RST} {WHITE_B}{fmt_lat(e2e_st['p50'], '6.1f')}{RST} {WHITE}{fmt_lat(e2e_st['p90'], '6.1f')}{RST} {WHITE}{fmt_lat(e2e_st['p95'], '6.1f')}{RST} {WHITE}{fmt_lat(e2e_st['p99'], '6.1f')}{RST}  {DIM}{'n=' + str(done):>9}{RST}",
+    ]
+    right1_box = render_box("Latency & Prefix Hit Rate", right1_rows, rw)
+
+    # --- Row 2 & Row 3 calculations ---
+    p_max_seqs = int(params.get("p_max_num_seqs") or run_env.get("P_MAX_NUM_SEQS") or 20)
+    d_max_seqs = int(params.get("d_max_num_seqs") or run_env.get("D_MAX_NUM_SEQS") or 20)
+    p_max_slots = max(1, (len(ps) or p_cnt) * p_dp * p_max_seqs)
+    d_max_slots = max(1, d_cnt_eff * d_dp * d_max_seqs)
+
+    left2_rows = []
+    right2_rows = []
+    bottom_rows = []
+    snap_data = {
+        "timestamp": now_str,
+        "run_dir": d,
+        "case": case_name,
+        "trial": trial_name,
+        "phase": phase,
+        "status": status_name,
+        "topology": topo_str,
+        "elapsed_s": round(elapsed, 2),
+        "throughput": {
+            "output_tok_s": round(out_tps, 2),
+            "output_tok_s_60s": round(recent_out_tps, 2),
+            "input_tok_s": round(in_tps, 2),
+            "req_s": round(req_s, 3),
+            "done": done,
+            "inflight": inflight,
+            "peak_inflight": peak_inflight,
+            "errors": err,
+        },
+        "latency": {"ttft_s": ttft_st, "tpot_ms": tpot_st, "e2e_s": e2e_st},
+        "prefix_hit_pct": {"total": p_hit_pct, "local": p_loc_pct, "external": p_ext_pct, "recent_60s": p_hit_60s},
+        "d_dram_hits": dram_hits,
+    }
+
+    if m and ps and ds_roles:
+        active = [s for s in samples if t0 is None or float(s["time"]) >= t0] or samples
+        p_run_hist = [sum(float(s[p].get("running", 0)) for p in ps if p in s) for s in active]
+        p_kv_hist = [sum(float(s[p].get("kv_usage", 0)) for p in ps if p in s) / len(ps) for s in active]
+        d_run_hist = [sum(float(s[dr].get("running", 0)) for dr in ds_roles if dr in s) for s in active]
+        d_kv_hist = [sum(float(s[dr].get("kv_usage", 0)) for dr in ds_roles if dr in s) / d_cnt_eff for s in active]
+
+        p_run_cur = sum(float(m[p].get("running", 0)) for p in ps)
+        p_run_mean = sum(p_run_hist) / len(p_run_hist)
+        p_run_peak = max(p_run_hist)
+        p_wait_cur = int(sum(float(m[p].get("waiting", 0)) for p in ps))
+
+        p_kv_cur = sum(float(m[p].get("kv_usage", 0)) for p in ps) / len(ps)
+        p_kv_mean = sum(p_kv_hist) / len(p_kv_hist)
+        p_kv_peak = max(p_kv_hist)
+
+        d_run_cur = sum(float(m[dr].get("running", 0)) for dr in ds_roles)
+        d_run_mean = sum(d_run_hist) / len(d_run_hist)
+        d_run_peak = max(d_run_hist)
+        d_wait_cur = int(sum(float(m[dr].get("waiting", 0)) for dr in ds_roles))
+        d_cap_cur = int(sum(float(m[dr].get("capacity", 0)) for dr in ds_roles))
+
+        d_kv_cur = sum(float(m[dr].get("kv_usage", 0)) for dr in ds_roles) / d_cnt_eff
+        d_kv_mean = sum(d_kv_hist) / len(d_kv_hist)
+        d_kv_peak = max(d_kv_hist)
+
+        # Store & DRAM pool bars (Left Card 2)
+        p_st = sum(float(m["master"].get(p + "_segment_allocated_bytes", 0.0)) for p in ps)
+        p_cap = sum(float(m["master"].get(p + "_segment_total_capacity_bytes", 0.0)) for p in ps) or float(p_store_cfg * len(ps))
+        d_st = sum(float(m["master"].get(dr + "_segment_allocated_bytes", 0.0)) for dr in ds_roles)
+        d_st_cap = sum(float(m["master"].get(dr + "_segment_total_capacity_bytes", 0.0)) for dr in ds_roles) or float(d_store_cfg * d_cnt_eff)
+        tot_st = p_st + d_st
+        tot_st_cap = max(1.0, p_cap + d_st_cap)
+        tot_st_pct = 100.0 * tot_st / tot_st_cap
+        ev_map = m["master"].get("eviction") or {}
+        ev_cnt = int(round(float(ev_map.get("master_attempted_evictions_total", 0.0))))
+
+        bar_w = max(8, min(14, lw - 42))
+        left2_rows.append(
+            f"{GRAY}Store   {RST} {bar(tot_st_pct / 100.0, bar_w, pct_color(tot_st_pct))} "
+            f"{WHITE_B}{tot_st_pct:5.1f}%{RST} {tot_st:5.0f}/{tot_st_cap:.0f}G {DIM}ev={ev_cnt}{RST}"
+        )
+        for p in ps:
+            pu = float(m["master"].get(p + "_segment_allocated_bytes", 0.0))
+            pc = float(m["master"].get(p + "_segment_total_capacity_bytes", 0.0)) or float(p_store_cfg)
+            ppct = (100.0 * pu / pc) if pc > 0 else 0.0
+            ppk = max(float(s["master"].get(p + "_segment_allocated_bytes", 0.0)) for s in active)
+            ppk_pct = (100.0 * ppk / pc) if pc > 0 else 0.0
+            left2_rows.append(
+                f"{CYAN}{p:<8}{RST} {bar(ppct / 100.0, bar_w, pct_color(ppct, 80.0, 90.0))} "
+                f"{WHITE}{ppct:5.1f}%{RST} {pu:5.1f}/{pc:.0f}G {DIM}pk {ppk_pct:4.1f}%{RST}"
             )
-            if has_p_run:
-                pr = " ".join(f"{p}={int(m[p].get('running', 0))}" for p in ps)
-                pr_tot = sum(int(m[p].get("running", 0)) for p in ps)
-                lines.append(
-                    f"P 运行态: 瞬时({pr}, 合={pr_tot} | 均 {p_run_mean:.2f}) | 等待({pq}, 合={pq_tot}){pkv_s}"
-                )
-            else:
-                lines.append(f"P 运行态: 瞬时(旧日志未采) | 等待({pq}, 合={pq_tot}){pkv_s}")
 
-            # D running / waiting / capacity + per-DP load balance (supports 1D or 2D)
-            has_d_run = any("running" in m[dr] for dr in ds_roles)
-            d_cap = sum(int(m[dr].get("capacity", 0)) for dr in ds_roles)
-            if has_d_run:
-                d_run = sum(int(m[dr].get("running", 0)) for dr in ds_roles)
-                d_wait = sum(int(m[dr].get("waiting", 0)) for dr in ds_roles)
-                per_d_s = ""
-                if len(ds_roles) > 1:
-                    per_d_s = " [" + " ".join(
-                        f"{('D1' if dr == 'D' else dr)}={int(m[dr].get('running', 0))}(kv={100.0 * float(m[dr].get('kv_usage', 0)):.1f}%)"
-                        for dr in ds_roles
-                    ) + "]"
-                lines.append(
-                    f"D 运行态: 瞬时运行={d_run}{per_d_s} (均 {d_run_mean:.1f} / 峰 {d_run_peak:.0f}) | "
-                    f"总等待={d_wait} | 容量等待={d_cap}"
-                )
-            else:
-                lines.append(f"D 运行态: 瞬时运行=(旧日志未采) | 容量等待={d_cap}")
+        plan = dlog_info.get("plan") if dlog_info else None
+        avail_hbm = dlog_info.get("avail_hbm_gib") if dlog_info else None
+        ratio = float(dlog_info.get("ratio") or MAIN_TO_IDX_RATIO) if dlog_info else MAIN_TO_IDX_RATIO
+        keep_dev = bool(dlog_info.get("keep_device_kv_cache")) if dlog_info else False
+        if plan and plan.get("host_gib", 0) > 0:
+            host_dp = float(plan["host_gib"])
+            dev_dp = float(plan["device_gib"])
+            idx_dp = float(dlog_info["indexer_alloc_gib_per_dp"])
+            limiter = plan.get("limiter", "?")
+        else:
+            host_dp = float(sparse_cfg)
+            dev_dp = host_dp / ratio
+            idx_dp = dev_dp
+            limiter = "est"
+        host_node = host_dp * d_dp
+        host_tot = host_node * d_cnt_eff
+        d_dram_used = host_tot * d_kv_cur
+        left2_rows.append(
+            f"{GRAY}D DRAM  {RST} {bar(d_kv_cur, bar_w, PURPLE)} "
+            f"{WHITE_B}{100.0 * d_kv_cur:5.1f}%{RST} {d_dram_used:5.0f}/{host_tot:.0f}G {DIM}a{100.0 * d_kv_mean:.0f}/p{100.0 * d_kv_peak:.0f}%{RST}"
+        )
+        for dr in ds_roles:
+            lbl = ("D1" if len(ds_roles) > 1 else "D") if dr == "D" else dr
+            dk_cur = float(m[dr].get("kv_usage", 0.0))
+            dk_pk = max(float(s[dr].get("kv_usage", 0.0)) for s in active if dr in s)
+            st_extra = f" s{float(m['master'].get(dr + '_segment_allocated_bytes', 0.0)):.0f}G" if d_st_cap > 0 else ""
+            left2_rows.append(
+                f"{PURPLE}{lbl:<8}{RST} {bar(dk_cur, bar_w, PURPLE)} "
+                f"{WHITE}{100.0 * dk_cur:5.1f}%{RST} {host_node * dk_cur:5.1f}/{host_node:.0f}G {DIM}pk {100.0 * dk_pk:4.1f}%{st_extra}{RST}"
+            )
+
+        # Right Card 2: Batch Utilization, HBM Utilization & Tag DRAM Hit (Scheme-1)
+        rb_w = 6
+        p_util = 100.0 * p_run_mean / p_max_slots
+        d_util = 100.0 * d_run_mean / d_max_slots
+        right2_rows.append(
+            f"{GRAY}P Batch {RST} {bar(p_util / 100.0, rb_w, CYAN)} "
+            f"{WHITE}{p_run_cur:3.0f}{RST} | {CYAN_B}{p_run_mean:5.1f}/{p_max_slots}{RST} {p_util:4.1f}% pk{p_run_peak:<3.0f} w{p_wait_cur}"
+        )
+        right2_rows.append(
+            f"{GRAY}D Batch {RST} {bar(d_util / 100.0, rb_w, PURPLE)} "
+            f"{WHITE}{d_run_cur:3.0f}{RST} | {PURPLE_B}{d_run_mean:5.1f}/{d_max_slots}{RST} {d_util:4.1f}% pk{d_run_peak:<3.0f} w{d_wait_cur}/c{d_cap_cur}"
+        )
+        right2_rows.append(
+            f"{GRAY}P HBM   {RST} {bar(p_kv_mean, rb_w, pct_color(100.0 * p_kv_mean))} "
+            f"{WHITE}{100.0 * p_kv_cur:4.1f}%{RST} | avg {WHITE_B}{100.0 * p_kv_mean:4.1f}%{RST} pk {pct_color(100.0 * p_kv_peak)}{100.0 * p_kv_peak:4.1f}%{RST}"
+        )
+
+        hbm_dp = dev_dp if keep_dev else idx_dp
+        hbm_cur_g = hbm_dp * d_kv_cur
+        hbm_mean_g = hbm_dp * d_kv_mean
+        hbm_pk_g = hbm_dp * d_kv_peak
+        if avail_hbm and avail_hbm > 0:
+            dh_c = 100.0 * hbm_cur_g / avail_hbm
+            dh_m = 100.0 * hbm_mean_g / avail_hbm
+            dh_p = 100.0 * hbm_pk_g / avail_hbm
+            alloc_pct = 100.0 * hbm_dp / avail_hbm
+            right2_rows.append(
+                f"{GRAY}D HBM   {RST} {bar(dh_m / 100.0, rb_w, pct_color(dh_m))} "
+                f"{WHITE}{dh_c:4.1f}%{RST} | avg {WHITE_B}{dh_m:4.1f}%{RST} pk {pct_color(dh_p)}{dh_p:4.1f}%{RST} {DIM}({hbm_mean_g:.1f}/{avail_hbm:.1f}G){RST}"
+            )
+            d_lim_extra = f"{hbm_dp:.1f}/{avail_hbm:.1f}G({alloc_pct:.0f}%)"
+        else:
+            dh_c = dh_m = dh_p = None
+            right2_rows.append(
+                f"{GRAY}D HBM   {RST} {bar(d_kv_mean, rb_w, PURPLE)} "
+                f"{WHITE}{hbm_cur_g:.1f}G{RST} | avg {WHITE_B}{hbm_mean_g:.1f}G{RST} pk {hbm_pk_g:.1f}G {DIM}(no dlog){RST}"
+            )
+            d_lim_extra = f"~{hbm_dp:.1f}G/DP"
+
+        # D-side Prometheus local DRAM prefix hit (always available when telemetry scrapes D)
+        dq_tot = sum(max(0.0, float(m[dr].get("query", 0.0)) - float(first[dr].get("query", 0.0))) for dr in ds_roles if dr in first)
+        dh_tot = sum(max(0.0, float(m[dr].get("local_hit", 0.0)) - float(first[dr].get("local_hit", 0.0))) for dr in ds_roles if dr in first)
+        d_prom_s = f"D_prom={min(100.0, 100.0 * dh_tot / dq_tot):.1f}%" if dq_tot > 0 else "D_prom=-"
+        keep_note = f"{RED}keepDev=ON{RST} " if keep_dev else ""
+        right2_rows.append(f"{GRAY}D Plan  {RST} {keep_note}lim={CYAN}{limiter}{RST} | {d_lim_extra} | {DIM}{d_prom_s}{RST}")
+
+        if dram_hits is not None:
+            right2_rows.append(
+                f"{GRAY}Tag Hit {RST} DRAM {GREEN_B}{dram_hits['dram_hit_requests']}/{dram_hits['requests']}{RST} ({dram_hits['dram_hit_req_pct']:.1f}%) | "
+                f"DecPg {PURPLE_B}{dram_hits['decode_hit_requests']}/{dram_hits['requests']}{RST} ({dram_hits['decode_hit_req_pct']:.1f}%)"
+            )
+            right2_rows.append(
+                f"{GRAY}Avg Hit {RST} {WHITE_B}{dram_hits['avg_hit_pages']:.1f}{RST}pg ({CYAN}{dram_hits['token_hit_pct']:.1f}%{RST}t) | "
+                f"Dec {WHITE_B}{dram_hits['avg_decode_pages']:.1f}{RST} {DIM}(hit {dram_hits['avg_decode_pages_when_hit']:.1f}pg){RST}"
+            )
+            right2_rows.append(
+                f"{GRAY}Session {RST} same_tag={WHITE}{dram_hits['followup_same_tag']}{RST} "
+                f"(dec_hit {GREEN}{dram_hits['followup_same_tag_decode_hit']}{RST}) | "
+                f"diff_tag={YELLOW}{dram_hits['followup_diff_tag']}{RST} {DIM}({dram_hits['tags_count']}t){RST}"
+            )
+        else:
+            right2_rows.append(f"{GRAY}Tag Hit {RST} {DIM}waiting for logs/d-dram-hits.jsonl (Scheme-1){RST}")
+            right2_rows.append(f"{GRAY}Avg Hit {RST} {DIM}{d_prom_s}{RST}")
+            right2_rows.append(f"{GRAY}Session {RST} {DIM}-{RST}")
+
+        # Balance left2 and right2 height cleanly
+        max_r2 = max(len(left2_rows), len(right2_rows))
+        while len(left2_rows) < max_r2:
+            left2_rows.append("")
+        while len(right2_rows) < max_r2:
+            right2_rows.append("")
+
+        # Row 3: Per-DP Load Balance (D & P)
+        d_role_hosts: dict[str, str] = {}
+        if dram_hits is not None:
+            by_tag_map = dram_hits["by_tag"]
+            tag_hosts = sorted({t.rsplit(":dp", 1)[0] for t in by_tag_map if ":dp" in t})
             for dr in ds_roles:
-                dp_r = m[dr].get("dp_running") or []
-                dp_k = m[dr].get("dp_kv_usage") or []
-                dp_w = m[dr].get("dp_waiting") or []
-                n_dp_show = max(len(dp_r), len(dp_k))
-                if n_dp_show > 1:
-                    dp_items = []
-                    for idx in range(n_dp_show):
-                        r_v = f"{int(dp_r[idx])}" if idx < len(dp_r) else "-"
-                        k_v = f"{100.0 * float(dp_k[idx]):.1f}%" if idx < len(dp_k) else "-"
-                        w_v = f" w={int(dp_w[idx])}" if idx < len(dp_w) and int(dp_w[idx]) > 0 else ""
-                        dp_items.append(f"DP{idx}[run={r_v} kv={k_v}{w_v}]")
-                    lbl = "D 各 DP " if len(ds_roles) == 1 else (f"{'D1' if dr == 'D' else dr} 各DP ")
-                    lines.append(f"{lbl}: " + " ".join(dp_items))
+                h_ip = (run_env.get("D") or run_env.get("D1") or "") if dr == "D" else (run_env.get(dr) or "")
+                if h_ip and any(t.startswith(f"{h_ip}:dp") for t in by_tag_map):
+                    d_role_hosts[dr] = h_ip
+            rem_hosts = [h for h in tag_hosts if h not in d_role_hosts.values()]
+            for dr in ds_roles:
+                if dr not in d_role_hosts and rem_hosts:
+                    d_role_hosts[dr] = rem_hosts.pop(0)
 
-            # Prefix hit breakdown (Total = Local HBM + Mooncake External, plus per-P)
-            q_local_tot = sum(max(0.0, m[p]["query"] - first[p]["query"]) for p in ps if p in first)
-            q_ext_tot = sum(max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0)) for p in ps if p in first)
-            lh_tot = sum(max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) for p in ps if p in first)
-            eh_tot = sum(max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"]) for p in ps if p in first)
-            if q_local_tot > 0 or q_ext_tot > 0:
-                per_p_hit = []
-                q_tot = 0.0
-                for p in ps:
-                    if p in first:
-                        ql = max(0.0, m[p]["query"] - first[p]["query"])
-                        qe = max(0.0, m[p].get("ext_query", 0.0) - first[p].get("ext_query", 0.0))
-                        qp = ql if ql > 0 else qe
-                        q_tot += qp
-                        hp = max(0.0, m[p]["local_hit"] - first[p]["local_hit"]) + max(0.0, m[p]["ext_hit"] - first[p]["ext_hit"])
-                        per_p_hit.append(f"{p}={min(100.0, 100.0 * hp / qp):.1f}%" if qp > 0 else f"{p}=-")
-                lines.append(
-                    f"前缀命中: P合计 {min(100.0, 100.0 * (lh_tot + eh_tot) / q_tot):.1f}% = "
-                    f"本地HBM {min(100.0, 100.0 * lh_tot / q_tot):.1f}% + Mooncake外部 {min(100.0, 100.0 * eh_tot / q_tot):.1f}%  "
-                    f"({' '.join(per_p_hit)})"
+        for dr in ds_roles:
+            lbl = ("D1" if len(ds_roles) > 1 else "D") if dr == "D" else dr
+            dp_r = m[dr].get("dp_running") or []
+            dp_k = m[dr].get("dp_kv_usage") or []
+            dp_w = m[dr].get("dp_waiting") or []
+            n_dp = max(len(dp_r), len(dp_k), d_dp)
+            cell_w = min(26, max(20, (W - 4 - 5 - 3 * max(0, n_dp - 1)) // max(1, n_dp)))
+            cells = []
+            for idx in range(n_dp):
+                rv = int(dp_r[idx]) if idx < len(dp_r) else 0
+                kv = 100.0 * float(dp_k[idx]) if idx < len(dp_k) else 0.0
+                wv = int(dp_w[idx]) if idx < len(dp_w) else 0
+                w_tag = f" w{wv}" if wv > 0 else ""
+                c = (
+                    f"DP{idx} {bar(rv / max(1, d_max_seqs), 4, PURPLE)} "
+                    f"{pct_color(100.0 * rv / max(1, d_max_seqs))}{rv:2d}/{d_max_seqs}{RST} "
+                    f"kv {pct_color(kv, 75.0, 90.0)}{kv:4.1f}%{RST}{DIM}{w_tag}{RST}"
                 )
-            elif eh_tot > 0:
-                # P_PREFIX_CACHE=0 and telemetry lacked external_prefix_cache_queries_total:
-                # prefer live /metrics scrape on active P nodes; fallback to client prompt tokens.
-                live_q = live_h = 0.0
-                live_per_p = []
-                live_ok = (not args.run_dir or inflight > 0) and all(p_status.get(p) == "200" for p in ps)
-                if live_ok:
-                    for p in ps:
-                        got = fetch_live_ext_prefix(env.get(p, ""))
-                        if got is None or got[0] <= 0:
-                            live_ok = False
-                            break
-                        live_q += got[0]
-                        live_h += got[1]
-                        live_per_p.append(f"{p}={min(100.0, 100.0 * got[1] / got[0]):.1f}%")
-                if live_ok and live_q > 0:
-                    pct = min(100.0, 100.0 * live_h / live_q)
-                    lines.append(
-                        f"前缀命中: P合计 {pct:.1f}% = 本地HBM 0.0% + Mooncake外部 {pct:.1f}%  "
-                        f"({' '.join(live_per_p)})"
-                    )
-                else:
-                    denom = max(eh_tot, float(sent_in_tok or in_tok))
-                    if denom > 0:
-                        pct = min(100.0, 100.0 * eh_tot / denom)
-                        lines.append(
-                            f"前缀命中: P合计 {pct:.1f}% = 本地HBM 0.0% + Mooncake外部 {pct:.1f}%  "
-                            f"(ext_hit={fmt_num(eh_tot)} tok, 按输入token折算)"
+                cells.append(pad_vis(c, cell_w))
+            bottom_rows.append(f"{PURPLE_B}{lbl:<2}{RST} {BORDER}│{RST} " + f" {BORDER}│{RST} ".join(cells))
+            if dram_hits is not None and dr in d_role_hosts:
+                h_lbl = ("h1" if len(ds_roles) > 1 else "Dh") if dr == "D" else f"h{dr[1:]}"
+                h_ip = d_role_hosts[dr]
+                h_cells = []
+                for idx in range(n_dp):
+                    bt = dram_hits["by_tag"].get(f"{h_ip}:dp{idx}")
+                    if bt is not None:
+                        hp = bt["dram_hit_req_pct"]
+                        dp_pct = bt["decode_hit_req_pct"]
+                        ap = bt["avg_hit_pages"]
+                        ad = bt["avg_decode_pages"]
+                        hc = (
+                            f"{DIM}DP{idx}{RST} {GREEN if hp >= 50.0 else YELLOW}{hp:3.0f}%{RST} "
+                            f"{PURPLE}d{dp_pct:.0f}%{RST} {WHITE}{ap:.0f}p{RST}/{DIM}{ad:.0f}d{RST}"
                         )
                     else:
-                        lines.append(f"前缀命中: Mooncake外部命中 {fmt_num(eh_tot)} tok (P_PREFIX_CACHE=0)")
-            else:
-                lines.append("前缀命中: P合计 -")
+                        hc = f"{DIM}DP{idx}  -  d-  0p/0d{RST}"
+                    h_cells.append(pad_vis(hc, cell_w))
+                bottom_rows.append(f"{DIM}{h_lbl:<2}{RST} {BORDER}│{RST} " + f" {BORDER}│{RST} ".join(h_cells))
 
-            # Mooncake Store occupancy (P + D) + Eviction summary
-            p_st_each = " ".join(f"{p}={m['master'].get(p + '_segment_allocated_bytes', 0.0):.1f}G" for p in ps)
-            p_st = sum(m["master"].get(p + "_segment_allocated_bytes", 0.0) for p in ps)
-            p_cap = sum(m["master"].get(p + "_segment_total_capacity_bytes", 0.0) for p in ps) or (p_store_cfg * len(ps))
-            d_st = sum(m["master"].get(dr + "_segment_allocated_bytes", 0.0) for dr in ds_roles)
-            d_st_cap = sum(m["master"].get(dr + "_segment_total_capacity_bytes", 0.0) for dr in ds_roles) or (d_store_cfg * d_cnt_eff)
-            p_st_pct = (100.0 * p_st / p_cap) if p_cap > 0 else 0.0
-            if d_st_cap > 0 or d_st > 0:
-                d_st_each = (
-                    " (" + " ".join(
-                        f"{('D1' if dr == 'D' else dr)}={m['master'].get(dr + '_segment_allocated_bytes', 0.0):.1f}G"
-                        for dr in ds_roles
-                    ) + ")"
-                    if len(ds_roles) > 1 else ""
-                )
-                d_st_s = f" | D已用 {d_st:.1f}/{d_st_cap:.0f} GiB{d_st_each}"
+        p_dp_cells = []
+        for p in ps:
+            pr_l = m[p].get("dp_running") or []
+            pk_l = m[p].get("dp_kv_usage") or []
+            if pr_l or pk_l:
+                n_pdp = max(len(pr_l), len(pk_l))
+                for idx in range(n_pdp):
+                    rv = int(pr_l[idx]) if idx < len(pr_l) else 0
+                    kv = 100.0 * float(pk_l[idx]) if idx < len(pk_l) else 0.0
+                    p_dp_cells.append(f"{CYAN}{p}.DP{idx}{RST} {WHITE}{rv:2d}/{p_max_seqs}{RST} hbm {pct_color(kv, 75.0, 90.0)}{kv:4.1f}%{RST}")
             else:
-                d_st_s = " | D已用 0.0 GiB"
-            ev_map = m["master"].get("eviction") or {}
-            ev_s = ""
-            if ev_map:
-                ev_parts = [f"{k}={v:.0f}" for k, v in sorted(ev_map.items()) if v > 0][:3]
-                if ev_parts:
-                    ev_s = " | Evict(" + " ".join(ev_parts) + ")"
-            lines.append(f"Store   : P已用 {p_st:.1f}/{p_cap:.0f} GiB ({p_st_pct:.1f}%, {p_st_each}){d_st_s}{ev_s}")
+                rv = int(m[p].get("running", 0))
+                kv = 100.0 * float(m[p].get("kv_usage", 0))
+                p_dp_cells.append(f"{CYAN}{p}{RST} {WHITE}{rv:2d}/{p_dp * p_max_seqs}{RST} hbm {pct_color(kv, 75.0, 90.0)}{kv:4.1f}%{RST}")
+        for i in range(0, len(p_dp_cells), 4):
+            bottom_rows.append(f"{CYAN_B}P {RST} {BORDER}│{RST} " + f" {BORDER}│{RST} ".join(p_dp_cells[i:i + 4]))
 
-            # D Main KV (Host DRAM) + D Indexer K (NPU HBM)
-            kv_cur = sum(float(m[dr].get("kv_usage", 0.0)) for dr in ds_roles) / d_cnt_eff
-            plan = dlog_info.get("plan") if dlog_info else None
-            avail_hbm = dlog_info.get("avail_hbm_gib") if dlog_info else None
-            ratio = float(dlog_info.get("ratio") or MAIN_TO_IDX_RATIO) if dlog_info else MAIN_TO_IDX_RATIO
-            idx_dt = params.get("indexer_kv_dtype") or (dlog_info.get("indexer_kv_dtype") if dlog_info else None)
-            idx_tag = f"[{idx_dt}] " if idx_dt else ""
-            if plan and plan.get("host_gib", 0) > 0:
-                host_dp = float(plan["host_gib"])
-                host_tot = host_dp * d_dp * d_cnt_eff
-                dev_dp = float(plan["device_gib"])
-                keep_dev = bool(dlog_info["keep_device_kv_cache"])
-                idx_dp = float(dlog_info["indexer_alloc_gib_per_dp"])
-                limiter = plan.get("limiter", "?")
-                lines.append(
-                    f"D 主KV  : DRAM {host_tot * kv_cur:.1f}/{host_tot:.1f} GiB "
-                    f"(逻辑KV {100.0 * kv_cur:.1f}%, 均 {100.0 * d_kv_mean:.1f}%, 峰 {100.0 * d_kv_peak:.1f}% | "
-                    f"单DP {host_dp * kv_cur:.1f}/{host_dp:.1f}G | 瓶颈: {limiter})"
-                )
-                if keep_dev:
-                    dev_cur = dev_dp * kv_cur
-                    dev_pk = dev_dp * d_kv_peak
-                    idx_note = f" | 纯IdxK {idx_dp * kv_cur:.2f}/{idx_dp:.2f}G"
-                    if avail_hbm and avail_hbm > 0:
-                        lines.append(
-                            f"D HBM KV: {idx_tag}主KV+IdxK 单DP {dev_cur:.2f}/{dev_dp:.2f} GiB "
-                            f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * dev_cur / avail_hbm:.1f}%, "
-                            f"峰 {100.0 * dev_pk / avail_hbm:.1f}% | 满分配占 {100.0 * dev_dp / avail_hbm:.1f}%{idx_note})"
-                        )
-                    else:
-                        lines.append(f"D HBM KV: {idx_tag}主KV+IdxK 单DP {dev_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_pk:.2f}G{idx_note})")
-                elif avail_hbm and avail_hbm > 0:
-                    idx_cur = idx_dp * kv_cur
-                    idx_pk = idx_dp * d_kv_peak
-                    lines.append(
-                        f"D IdxK  : {idx_tag}HBM 单DP {idx_cur:.2f}/{idx_dp:.2f} GiB "
-                        f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * idx_cur / avail_hbm:.1f}%, "
-                        f"峰 {100.0 * idx_pk / avail_hbm:.1f}% | 满分配占 {100.0 * idx_dp / avail_hbm:.1f}%)"
-                    )
-                else:
-                    lines.append(f"D IdxK  : {idx_tag}HBM 单DP {idx_dp * kv_cur:.2f}/{idx_dp:.2f} GiB (峰 {idx_dp * d_kv_peak:.2f}G)")
-            else:
-                host_dp = float(sparse_cfg)
-                host_tot = host_dp * d_dp * d_cnt_eff
-                dev_dp = host_dp / ratio
-                lines.append(
-                    f"D 主KV  : DRAM ~{host_tot * kv_cur:.1f}/{host_tot:.0f} GiB "
-                    f"(逻辑KV {100.0 * kv_cur:.1f}%, 均 {100.0 * d_kv_mean:.1f}%, 峰 {100.0 * d_kv_peak:.1f}% | "
-                    f"单DP ~{host_dp * kv_cur:.1f}/{host_dp:.0f}G, 按配额估算)"
-                )
-                if avail_hbm and avail_hbm > 0:
-                    idx_cur = dev_dp * kv_cur
-                    lines.append(
-                        f"D IdxK  : {idx_tag}HBM 单DP ~{idx_cur:.2f}/{dev_dp:.2f} GiB "
-                        f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * idx_cur / avail_hbm:.1f}%)"
-                    )
-                else:
-                    lines.append(
-                        f"D IdxK  : {idx_tag}HBM 单DP ~{dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB "
-                        f"(按 {ratio:.2f}:1 估算; 峰 ~{dev_dp * d_kv_peak:.2f}G | 加 --fetch-dlog 查精确HBM上限)"
-                    )
+        snap_data.update({
+            "batch": {
+                "p_running_cur": p_run_cur,
+                "p_running_mean": round(p_run_mean, 2),
+                "p_running_peak": p_run_peak,
+                "p_max_slots": p_max_slots,
+                "p_slot_util_pct": round(p_util, 2),
+                "d_running_cur": d_run_cur,
+                "d_running_mean": round(d_run_mean, 2),
+                "d_running_peak": d_run_peak,
+                "d_max_slots": d_max_slots,
+                "d_slot_util_pct": round(d_util, 2),
+            },
+            "hbm_util_pct": {
+                "p_cur": round(100.0 * p_kv_cur, 2),
+                "p_mean": round(100.0 * p_kv_mean, 2),
+                "p_peak": round(100.0 * p_kv_peak, 2),
+                "d_cur": round(dh_c, 2) if dh_c is not None else None,
+                "d_mean": round(dh_m, 2) if dh_m is not None else None,
+                "d_peak": round(dh_p, 2) if dh_p is not None else None,
+                "d_avail_hbm_gib": avail_hbm,
+                "d_limiter": limiter,
+            },
+            "memory_pools": {
+                "store_used_gib": round(tot_st, 2),
+                "store_cap_gib": round(tot_st_cap, 2),
+                "store_util_pct": round(tot_st_pct, 2),
+                "d_dram_used_gib": round(d_dram_used, 2),
+                "d_dram_cap_gib": round(host_tot, 2),
+                "d_dram_util_mean_pct": round(100.0 * d_kv_mean, 2),
+                "d_dram_util_peak_pct": round(100.0 * d_kv_peak, 2),
+            },
+        })
+    else:
+        left2_rows = [f"{DIM}Waiting for metrics.jsonl telemetry samples...{RST}"]
+        right2_rows = [f"{DIM}Waiting for P/D batch, HBM & DRAM hit data...{RST}"]
+        bottom_rows = [f"{DIM}Waiting for per-DP metrics...{RST}"]
+
+    telem_s = f"{telem_age_s}s" if telem_age_s < 3600 else (f"{telem_age_s // 3600}h" if telem_age_s < 86400 else f"{min(999, telem_age_s // 86400)}d")
+    left2_box = render_box("Memory Pools (Store & D HiSparse DRAM)", left2_rows, lw)
+    right2_box = render_box("Batch, HBM Utilization & Tag DRAM Hit", right2_rows, rw, right_title=f"telem {telem_s}")
+    bottom_box = render_box("Per-DP Load Balance (D Slots/KV%/TagHit & P Run/HBM%)", bottom_rows, W, right_title=f"D_slots={d_max_slots}  P_slots={p_max_slots}")
+
+    out_lines = []
+    out_lines.extend(header_box)
+    out_lines.extend(hstack(left1_box, right1_box, gap=gap))
+    out_lines.extend(hstack(left2_box, right2_box, gap=gap))
+    out_lines.extend(bottom_box)
 
     if recent_errors:
-        lines.append(f"最近失败 (共 {len(recent_errors)} 条，显示最新 3 条):")
+        err_rows = []
         for wt, rid, msg in recent_errors[-3:]:
             ts = time.strftime("%H:%M:%S", time.localtime(wt)) if wt else "??:??:??"
-            short = msg.replace("\n", " ")[:110]
-            lines.append(f"  - [{ts}] {rid}: {short}")
+            err_rows.append(f"{RED}[{ts}]{RST} {WHITE}{rid}{RST}: {DIM}{msg.replace(chr(10), ' ')}{RST}")
+        out_lines.extend(render_box(f"Recent Errors ({len(recent_errors)} total)", err_rows, W, border_color=RED, title_color=RED_B))
 
-    return "\n".join(lines)
+    save_s = f" · {GREEN}{saved_notice}{RST}" if saved_notice else ""
+    out_lines.append(
+        f" {DIM}Ctrl+C exit & save · refresh {args.interval:g}s · window 60s · read-only · {d}{RST}{save_s}"
+    )
+
+    frame = "\n".join(out_lines)
+    return frame, snap_data, d, is_finished
+
+
+def save_snapshot(prefix: str, frame_ansi: str, snap_data: dict) -> tuple[Path, Path, Path]:
+    base = Path(prefix)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    files = (
+        (Path(f"{base}.txt"), strip_ansi(frame_ansi) + "\n"),
+        (Path(f"{base}.ansi"), frame_ansi + "\n"),
+        (Path(f"{base}.json"), json.dumps(snap_data, indent=2, ensure_ascii=False) + "\n"),
+    )
+    for dst, content in files:
+        tmp = dst.with_name(f".{dst.name}.tmp.{pid}")
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    return files[0][0], files[1][0], files[2][0]
 
 
 def main():
     args = parse_args()
     dlog_cache = {}
-    while True:
-        out = render(args, dlog_cache)
-        if args.once:
-            print(out)
-            return
-        sys.stdout.write("\033[2J\033[H" + out + "\n")
-        sys.stdout.flush()
-        time.sleep(args.interval)
+    saved_for: set[str] = set()
+    last_state = (None, None, None)
+
+    def resolve_prefix(run_dir: str) -> str:
+        if args.save == "AUTO":
+            return os.path.join(run_dir, "watch-final")
+        if args.save:
+            return args.save
+        return os.path.join(run_dir, "watch-live")
+
+    try:
+        while True:
+            saved_notice = ""
+            frame, snap, rdir, is_fin = collect_and_render(args, dlog_cache)
+            last_state = (frame, snap, rdir)
+
+            if rdir and ((args.save is not None and (args.once or rdir not in saved_for)) or (is_fin and not args.no_save and rdir not in saved_for)):
+                pref = resolve_prefix(rdir)
+                p_txt, _, _ = save_snapshot(pref, frame, snap)
+                saved_for.add(rdir)
+                saved_notice = f"SAVED {p_txt.name}"
+                frame, snap, rdir, is_fin = collect_and_render(args, dlog_cache, saved_notice=saved_notice)
+                last_state = (frame, snap, rdir)
+
+            rendered = strip_ansi(frame) if args.plain else frame
+            if args.once:
+                print(rendered)
+                return
+            sys.stdout.write("\033[H\033[2J" + rendered + "\n")
+            sys.stdout.flush()
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        frame, snap, rdir = last_state
+        if rdir and not args.no_save and frame is not None and snap is not None:
+            pref = resolve_prefix(rdir)
+            p_txt, p_ansi, p_json = save_snapshot(pref, frame, snap)
+            sys.stderr.write(f"\nSaved final dashboard: {p_txt}  ({p_ansi.name}, {p_json.name})\n")
+        sys.exit(0)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        sys.exit(0)
+    main()
 PY
