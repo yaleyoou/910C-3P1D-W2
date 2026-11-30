@@ -22,7 +22,7 @@ if [[ ${AGENTX_BENCH_SPEC:-0} == 1 ]]; then
   export AGENTX_OUT_MAX=${AGENTX_OUT_MAX:-10240}
   export AGENTX_MAX_SEQ_TOKENS=${AGENTX_MAX_SEQ_TOKENS:-253952}
   export AGENTX_STRICT_TOKEN_IDS=${AGENTX_STRICT_TOKEN_IDS:-1}
-  export AGENTX_SNAPSHOT_SECS=${AGENTX_SNAPSHOT_SECS:-3600,5400,7200}
+  export AGENTX_SNAPSHOT_SECS=${AGENTX_SNAPSHOT_SECS:-3600,7200,10800}
 fi
 
 groups_arg=${1:?F1 | F1,F5,... | all}
@@ -74,6 +74,7 @@ d_indices=()
 d_addrs=("$D:8200")
 roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
 if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_addrs+=("$D2:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
+if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); d_addrs+=("$D3:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
 d_cnt=${#d_addrs[@]}
 n_nodes=${#roles[@]}
 name=glm52-3p1d

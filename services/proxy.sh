@@ -13,7 +13,7 @@ for h in "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}"; do
   if [[ -n $h ]]; then p_hosts+=("$h"); p_ports+=(8100); fi
 done
 d_hosts=(); d_ports=()
-for h in "${D:-${D1:-}}" "${D2:-}"; do
+for h in "${D:-${D1:-}}" "${D2:-}" "${D3:-}"; do
   if [[ -n $h ]]; then d_hosts+=("$h"); d_ports+=(8200); fi
 done
 exec python3 /deploy/tools/proxy_reliable.py \

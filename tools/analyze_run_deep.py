@@ -577,11 +577,13 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
 
     window_s = max(1e-6, hi - lo)
     ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
-    ds_roles = [d for d in ("D", "D2") if d in before] or (["D"] if "D" in before else [])
+    ds_roles = [d for d in ("D", "D2", "D3") if d in before] or (["D"] if "D" in before else [])
     p_count = g.get("p_count", len(ps))
     d_count = g.get("d_count", len(ds_roles) or 1)
     p_dp = int(g.get("p_dp", 1))
     d_dp = int(g.get("d_dp", 1))
+    p_max_seqs_per_dp = int(g["p_max_num_seqs"]) if "p_max_num_seqs" in g else None
+    p_total_slots = (p_count * p_dp * p_max_seqs_per_dp) if p_max_seqs_per_dp is not None else None
     d_max_seqs_per_dp = int(g.get("d_max_num_seqs") or 0)
     if d_max_seqs_per_dp <= 0:
         run_env_p = pdir / "cluster.env"
@@ -963,7 +965,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
                 "input_tokens": bk.get("input_tokens"),
                 "output_tokens": bk.get("output_tokens"),
                 "output_tokens_per_s": bk.get("output_tokens_per_s"),
-                "stream_output_tokens_per_s": bk.get("stream_output_tokens_per_s"),
+                "stream_out_tok_s": bk.get("stream_out_tok_s"),
                 "ttft_mean_s": bk.get("ttft_mean_s"),
                 "ttft_p50_s": bk.get("ttft_p50_s"),
                 "ttft_p95_s": bk.get("ttft_p95_s"),
@@ -993,6 +995,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
             "store_total_gib": p_store_cap + d_store_cap,
             "d_sparse_total_gib": d_sparse_cap,
             "total_budget_gib": p_store_cap + d_store_cap + d_sparse_cap,
+            "p_total_slots": p_total_slots,
             "d_total_slots": d_total_slots,
         },
         "dual_scope": dual_scope,
@@ -1010,7 +1013,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
             "input_tokens": in_tokens,
             "output_tokens": out_tokens,
             "output_tok_s": out_tokens / window_s,
-            "stream_out_tok_s": bucket.get("stream_output_tokens_per_s"),
+            "stream_out_tok_s": bucket.get("stream_out_tok_s"),
             "input_tok_s": in_tokens / window_s,
             "req_s": req_rate,
             "in_len": dist_stats([float(x) for x in in_lens]),
@@ -1045,6 +1048,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
         },
         "queue_and_batch": {
             "p_running": p_run_tot,
+            "p_slot_util_mean_pct": (100.0 * p_run_tot["mean"] / p_total_slots) if (p_run_tot["mean"] is not None and p_total_slots) else None,
             "p_waiting": p_wait_tot,
             "d_running": d_run_tot,
             "d_slot_util_mean_pct": (100.0 * d_run_tot["mean"] / d_total_slots) if (d_run_tot["mean"] is not None and d_total_slots > 0) else None,
@@ -1108,7 +1112,7 @@ def render_markdown(d: dict) -> str:
         "",
         f"- **运行目录**：`{d['run_path']}`",
         f"- **分析口径**：`{d['scope']}`（窗口 `{t['window_s']:.1f}s` / 配置 `{t['configured_duration_s']}s`）| **并发根树**：`c={t['concurrency_roots']}` | **P 本地 HBM APC**：`{'ON' if g.get('p_prefix_cache', 1) else 'OFF'}` | **P Chunked Prefill**：`{g.get('p_max_num_batched_tokens', 4096)}` | **Indexer K 精度**：`{g.get('indexer_kv_dtype', 'bf16')}`",
-        f"- **对称双池配额**：Mooncake Store `P {q['p_store_total_gib']} + D {q['d_store_total_gib']} = {q['store_total_gib']} GiB` | D HiSparse 主 KV `{q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`** | D 总物理并发槽 `{q['d_total_slots']}`",
+        f"- **对称双池配额**：Mooncake Store `P {q['p_store_total_gib']} + D {q['d_store_total_gib']} = {q['store_total_gib']} GiB` | D HiSparse 主 KV `{q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`** | P/D 总物理并发槽 `{fmt(q.get('p_total_slots'), '.0f')} / {q['d_total_slots']}`",
         "",
         "---",
         "",
@@ -1124,7 +1128,7 @@ def render_markdown(d: dict) -> str:
             f"| 统计时长 | `{fmt(w.get('window_s'), '.1f', ' s')}` ({fmt_dur(w.get('window_s') or 0)}) | `{fmt(a.get('window_s'), '.1f', ' s')}` ({fmt_dur(a.get('window_s') or 0)}) |",
             f"| 完成请求 / 失败请求 | `{w.get('requests_completed', 0):,}` / `{t['requests_failed']}` | `{a.get('requests_completed', 0):,}` / `{t['requests_failed']}` ({t['fail_rate_pct']:.2f}%) |",
             f"| **完工输出吞吐（Output Thpt）** | **{fmt(w.get('output_tokens_per_s'), '.2f', ' tok/s')}** | {fmt(a.get('output_tokens_per_s'), '.2f', ' tok/s')} |",
-            f"| **实时流式吞吐（Stream Thpt）** | **{fmt(w.get('stream_output_tokens_per_s'), '.2f', ' tok/s')}** | {fmt(a.get('stream_output_tokens_per_s'), '.2f', ' tok/s')} |",
+            f"| **实时流式吞吐（Stream Thpt）** | **{fmt(w.get('stream_out_tok_s'), '.2f', ' tok/s')}** | {fmt(a.get('stream_out_tok_s'), '.2f', ' tok/s')} |",
             f"| 总输入 / 总输出 tokens | `{fmt_num(w.get('input_tokens'))}` / `{fmt_num(w.get('output_tokens'))}` | `{fmt_num(a.get('input_tokens'))}` / `{fmt_num(a.get('output_tokens'))}` |",
             f"| TTFT 均值 / P50 / P95 / P99 (s) | `{fmt(w.get('ttft_mean_s'))}` / `{fmt(w.get('ttft_p50_s'))}` / **`{fmt(w.get('ttft_p95_s'))}`** / `{fmt(w.get('ttft_p99_s'))}` | `{fmt(a.get('ttft_mean_s'))}` / `{fmt(a.get('ttft_p50_s'))}` / `{fmt(a.get('ttft_p95_s'))}` / `{fmt(a.get('ttft_p99_s'))}` |",
             f"| TPOT 均值 / P50 / P95 (ms) | `{fmt(w.get('tpot_mean_ms'))}` / `{fmt(w.get('tpot_p50_ms'))}` / **`{fmt(w.get('tpot_p95_ms'))}`** | `{fmt(a.get('tpot_mean_ms'))}` / `{fmt(a.get('tpot_p50_ms'))}` / `{fmt(a.get('tpot_p95_ms'))}` |",
@@ -1135,6 +1139,7 @@ def render_markdown(d: dict) -> str:
     il = t["in_len"]
     ol = t["out_len"]
     rt = t["root_turns"]
+    p_slot_s = f" ({fmt(qb['p_slot_util_mean_pct'], '.1f', '%')} 槽)" if qb.get("p_slot_util_mean_pct") is not None else ""
     lines += [
         f"- **请求长度分布（`{d['scope']}`）**：输入均 `{fmt_num(il['mean'])}`（P50 `{fmt_num(il['p50'])}`, P90 `{fmt_num(il['p90'])}`, P95 `{fmt_num(il['p95'])}`, P99 `{fmt_num(il['p99'])}`, Max `{fmt_num(il['max'])}`）；输出均 `{fmt_num(ol['mean'])}`（P50 `{fmt_num(ol['p50'])}`, P90 `{fmt_num(ol['p90'])}`, P95 `{fmt_num(ol['p95'])}`, Max `{fmt_num(ol['max'])}`）",
         f"- **会话树推进**：启动根树 `{t['roots_started']}` / 完成根树 `{t['roots_completed']}` | 单树平均完成轮次 `{fmt(rt['mean'], '.1f')}`（P50 `{fmt(rt['p50'], '.0f')}`, Max `{fmt(rt['max'], '.0f')}`）| 客户端在途 BS 均 `{fmt(t['client_inflight']['mean'], '.1f')}` / P95 `{fmt(t['client_inflight']['p95'], '.0f')}` / 峰 `{fmt(t['client_inflight']['max'], '.0f')}`",
@@ -1146,7 +1151,7 @@ def render_markdown(d: dict) -> str:
         "### 2.1 集群总览（时间积分分布）",
         "| 队列 / 批次维度 | 均值 | P50 | P90 | P95 | P99 | 峰值 | >0 时长占比 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
-        f"| **P 端 Running Batch（合计）** | **{fmt(qb['p_running']['mean'])}** | {fmt(qb['p_running']['p50'], '.0f')} | {fmt(qb['p_running']['p90'], '.0f')} | {fmt(qb['p_running']['p95'], '.0f')} | {fmt(qb['p_running']['p99'], '.0f')} | **{fmt(qb['p_running']['max'], '.0f')}** | {fmt(qb['p_running']['gt_pct'], '.1f', '%')} |",
+        f"| **P 端 Running Batch（合计）** | **{fmt(qb['p_running']['mean'])}**{p_slot_s} | {fmt(qb['p_running']['p50'], '.0f')} | {fmt(qb['p_running']['p90'], '.0f')} | {fmt(qb['p_running']['p95'], '.0f')} | {fmt(qb['p_running']['p99'], '.0f')} | **{fmt(qb['p_running']['max'], '.0f')}** | {fmt(qb['p_running']['gt_pct'], '.1f', '%')} |",
         f"| **P 端平均排队 Waiting（合计）** | **{fmt(qb['p_waiting']['mean'])}** | {fmt(qb['p_waiting']['p50'], '.0f')} | {fmt(qb['p_waiting']['p90'], '.0f')} | {fmt(qb['p_waiting']['p95'], '.0f')} | {fmt(qb['p_waiting']['p99'], '.0f')} | **{fmt(qb['p_waiting']['max'], '.0f')}** | {fmt(qb['p_waiting']['gt_pct'], '.1f', '%')} |",
         f"| **D 端 Running Batch（合计）** | **{fmt(qb['d_running']['mean'])}** ({fmt(qb['d_slot_util_mean_pct'], '.1f', '%')} 槽) | {fmt(qb['d_running']['p50'], '.0f')} | {fmt(qb['d_running']['p90'], '.0f')} | {fmt(qb['d_running']['p95'], '.0f')} | {fmt(qb['d_running']['p99'], '.0f')} | **{fmt(qb['d_running']['max'], '.0f')}** | {fmt(qb['d_running']['gt_pct'], '.1f', '%')} |",
         f"| **D 端总排队 Waiting（合计）** | **{fmt(qb['d_waiting']['mean'])}** | {fmt(qb['d_waiting']['p50'], '.0f')} | {fmt(qb['d_waiting']['p90'], '.0f')} | {fmt(qb['d_waiting']['p95'], '.0f')} | {fmt(qb['d_waiting']['p99'], '.0f')} | **{fmt(qb['d_waiting']['max'], '.0f')}** | {fmt(qb['d_waiting']['gt_pct'], '.1f', '%')} |",
@@ -1279,7 +1284,7 @@ def render_markdown(d: dict) -> str:
     lines += [
         "---",
         "",
-        "## 五、双 D 节点 Host DRAM 主 KV 与 NPU HBM Indexer K 占用",
+        "## 五、各 D 节点 Host DRAM 主 KV 与 NPU HBM Indexer K 占用",
         "",
         "| D 节点 | Indexer 精度 | 单 Die 可用 HBM | 单 DP 分配 DRAM / IdxK | 整机 DRAM 均/峰占用 | 单 DP IdxK HBM 均/峰（占可用HBM%） | 容量瓶颈 | 跑满 HBM 需 DRAM/DP |",
         "|---|---|---:|---:|---:|---:|---|---:|",
@@ -1393,7 +1398,7 @@ def render_markdown(d: dict) -> str:
             m = so.get("metrics") or {}
             lines.append(
                 f"| **`{k}`** | {m.get('requests_completed', 0):,} / {so.get('requests_inflight', 0)} / {so.get('requests_failed', 0)} | "
-                f"{fmt(m.get('output_tokens_per_s'))} | **{fmt(m.get('stream_output_tokens_per_s'))}** | "
+                f"{fmt(m.get('output_tokens_per_s'))} | **{fmt(m.get('stream_out_tok_s'))}** | "
                 f"{fmt(m.get('ttft_mean_s'))} / {fmt(m.get('ttft_p95_s'))} | "
                 f"{fmt(m.get('tpot_mean_ms'))} / {fmt(m.get('tpot_p95_ms'))} | "
                 f"{fmt(m.get('itl_mean_ms'))} / {fmt(m.get('itl_p95_ms'))} / {fmt(m.get('itl_p99_ms'))} |"

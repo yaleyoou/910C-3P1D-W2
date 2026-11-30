@@ -9,7 +9,7 @@ cd "$(dirname "$0")"; base=$PWD
 source cluster.env
 D=${D:-${D1:-}}
 SSH_D=${SSH_D:-${SSH_D1:-}}
-if grep -Eq '^P1=CHANGE_|^P2=CHANGE_|^P3=CHANGE_|^P4=CHANGE_|^D=CHANGE_|^D2=CHANGE_' cluster.env; then
+if grep -Eq '^P1=CHANGE_|^P2=CHANGE_|^P3=CHANGE_|^P4=CHANGE_|^D=CHANGE_|^D2=CHANGE_|^D3=CHANGE_' cluster.env; then
   echo "Please fill real IPv4 addresses for active P/D nodes in cluster.env first." >&2
   exit 1
 fi
@@ -25,6 +25,7 @@ if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); fi
 d_indices=()
 roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
 if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_indices+=("$((${#roles[@]} - 1))"); fi
+if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); d_indices+=("$((${#roles[@]} - 1))"); fi
 n_nodes=${#roles[@]}
 dkr=(docker)
 [[ -z ${DOCKER_HOST:-} ]] || dkr=(docker -H "$DOCKER_HOST")
