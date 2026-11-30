@@ -22,20 +22,31 @@
 两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
 组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
 
-在 P1 拉取最新代码和 `cases.tsv`，同步到全部 6 台节点后运行 120s 冒烟（启动前确认双 D 宿主机可用内存 `>= 1 TiB`，冒烟启动后查看 `bash logs.sh p1` 确认 P 端 `Available KV cache memory` 仍高于单条 256k 所需 `~22.7 GiB`）：
+在 P1（`.27`）的 Bash 中整段粘贴下面的命令。它沿用现有六节点 `cluster.env`，更新脚本并同步，启动 128 并发、10800 秒的正式回放。每次运行按时间生成独立的 trial 目录。3 小时发压窗口结束后，客户端等待在途请求完成。
 
 ```bash
-cd /home/c60040001/yxy/910C-3P1D-W2
-git fetch origin
-git checkout origin/main -- agentx.sh bench.sh case.sh cases.tsv logs.sh node.sh services/ setup_nodes.sh stop.sh sync_code.sh tools/ watch.sh RUN_4P2D.md
-bash sync_code.sh
-AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D_3T smoke3t 120 32
+(
+  set -e
+  cd /home/c60040001/yxy/910C-3P1D-W2
+  git fetch origin main
+  files=(
+    agentx.sh bench.sh case.sh cases.tsv
+    node.sh logs.sh sync_code.sh watch.sh
+    setup_nodes.sh stop.sh services/ tools/ RUN_4P2D.md
+  )
+  git checkout FETCH_HEAD -- "${files[@]}"
+  bash sync_code.sh
+  export AGENTX_BENCH_SPEC=1
+  export AGENTX_SNAPSHOT_SECS=3600,5400,7200,10800
+  trial="r3h_$(date +%Y%m%d_%H%M%S)"
+  bash agentx.sh B4P2D_3T "$trial" 10800 128
+)
 ```
 
-正式两小时回放使用独立的 trial 名称。
+如需先做 120 秒、32 并发冒烟，把上面最后一条 `bash agentx.sh` 命令替换为下行。在另一终端用 `bash logs.sh p1` 查看 `Available KV cache memory` 和 `NPU KV cache size`，确认 P 端支持配置的 256000 token 上下文。
 
 ```bash
-AGENTX_BENCH_SPEC=1 bash agentx.sh B4P2D_3T r1 7200 128
+  bash agentx.sh B4P2D_3T "smoke_$trial" 120 32
 ```
 
 ---
