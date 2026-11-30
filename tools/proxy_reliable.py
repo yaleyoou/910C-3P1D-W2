@@ -161,7 +161,10 @@ class ProxyState:
         self.metaserver_params = {}
         self.metaserver_ready_events = {}
         self.metaserver_dispatch_tasks = {}
+        self.metaserver_hit_recorded = set()
         self.metaserver_lock = asyncio.Lock()
+        dram_hit_log = os.environ.get("PROXY_DRAM_HIT_LOG", "/run-data/logs/d-dram-hits.jsonl")
+        self.dram_hit_fp = open(dram_hit_log, "a", buffering=1)
 
     def _update_prefiller_priority(self, server_idx: int):
         """Update the priority of a prefiller server in the heap."""
@@ -202,8 +205,8 @@ class ProxyState:
         async with self.req_id_lock:
             return str(uuid.uuid4())
 
-    def register_request_batch(self, parent_request_id, request_ids, req_data, request_length, api):
-        request_record = (copy.deepcopy(req_data), request_length, api, parent_request_id)
+    def register_request_batch(self, parent_request_id, request_ids, req_data, request_length, api, http_request_id=None):
+        request_record = (copy.deepcopy(req_data), request_length, api, parent_request_id, http_request_id)
         for request_id in request_ids:
             self.req_data_dict[request_id] = request_record
         self.metaserver_expected_ids[parent_request_id] = tuple(request_ids)
@@ -215,6 +218,7 @@ class ProxyState:
             request_ids = self.metaserver_expected_ids.pop(parent_request_id, ())
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
+                self.metaserver_hit_recorded.discard(request_id)
             self.metaserver_params.pop(parent_request_id, None)
             self.metaserver_ready_events.pop(parent_request_id, None)
             self.metaserver_dispatch_tasks.pop(parent_request_id, None)
@@ -500,7 +504,9 @@ async def _handle_completions(api: str, request: Request):
             with open("/run-data/logs/request-map.jsonl", "a") as mapping:
                 print(json.dumps({"http": request.headers.get("X-Request-Id"), "d_ids": request_ids_api}), file=mapping)
 
-        proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
+        proxy_state.register_request_batch(
+            request_id, request_ids_api, req_data, request_length, api, http_request_id=request.headers.get("X-Request-Id")
+        )
         req_data["kv_transfer_params"] = {
             "do_remote_decode": False,
             "do_remote_prefill": True,
@@ -718,12 +724,16 @@ async def dispatch_prefill_batch(
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     kv_transfer_params = await request.json()
+    dram_hit = kv_transfer_params.pop("_dram_hit", None)
     request_id = kv_transfer_params.get("request_id")
     request_record = proxy_state.req_data_dict.get(request_id)
     if request_record is None:
         raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
+    if dram_hit is None:
+        raise HTTPException(status_code=500, detail=f"Missing _dram_hit in metaserver callback for {request_id!r}; check dhook sync on D")
 
-    req_data, request_length, api, parent_request_id = request_record
+    req_data, request_length, api, parent_request_id, http_request_id = request_record
+    record_hit = None
     async with proxy_state.metaserver_lock:
         params_by_request_id = proxy_state.metaserver_params[parent_request_id]
         params_by_request_id[request_id] = kv_transfer_params
@@ -748,6 +758,14 @@ async def metaserver(request: Request):
             proxy_state.metaserver_dispatch_tasks[parent_request_id] = dispatch_task
             proxy_state.metaserver_ready_events[parent_request_id].set()
         ready_event = proxy_state.metaserver_ready_events[parent_request_id]
+        if request_id not in proxy_state.metaserver_hit_recorded:
+            dram_hit["http"] = http_request_id
+            dram_hit["tag"] = f"{dram_hit['host']}:dp{dram_hit['dp']}"
+            record_hit = dram_hit
+
+    if record_hit is not None:
+        proxy_state.dram_hit_fp.write(json.dumps(record_hit, separators=(",", ":")) + "\n")
+        proxy_state.metaserver_hit_recorded.add(request_id)
 
     if dispatch_task is None:
         await ready_event.wait()

@@ -233,10 +233,15 @@ class SFAPDRD2HProducerScheduler:
 
 
 import fcntl as _ov_fcntl
+import os as _ov_os
 import time as _ov_time
 import json as _ov_json
 
+_OV_WRITE_FULL_BLOCKS = _ov_os.environ.get("PHASE") != "perf"
+
 def _ov_write(event, **fields):
+    if not _OV_WRITE_FULL_BLOCKS:
+        return
     line = _ov_json.dumps(dict(t_ns=_ov_time.time_ns(), event=event, **fields)) + '\n'
     with open('/run-data/logs/d-blocks.jsonl', 'a') as stream:
         _ov_fcntl.flock(stream.fileno(), _ov_fcntl.LOCK_EX)
@@ -317,6 +322,13 @@ class SFAPDRD2HScheduler:
         self._cancelled_metaserver_requests: set[str] = set()
         self._metaserver_lock = threading.Lock()
         self._shutdown_event = threading.Event()
+        # Per-DP in-memory DRAM page provenance: physical_slot -> (block_hash, "prompt"|"decode").
+        # Used to measure whether routed requests hit KV pages left by prior decode on this DP.
+        self._dp_rank = pc.data_parallel_rank
+        self._slot_origin: dict[int, tuple[Any, str]] = {}
+        self._req_prompt_full_pages: dict[str, int] = {}
+        hit_dir = _ov_os.environ.get("DHOOK_DRAM_HIT_DIR", "/run-data/logs")
+        self._dram_hit_fp = open(f"{hit_dir}/d-dram-hits-dp{self._dp_rank}.jsonl", "a", buffering=1)
 
     def _find_dspark_context_groups(self) -> tuple[int, ...]:
         """Find resident draft MLA groups without changing attention semantics."""
@@ -385,7 +397,40 @@ class SFAPDRD2HScheduler:
         main_block_ids = list(block_ids_by_group[self.main_group_idx])
         indexer_block_ids = list(block_ids_by_group[self.indexer_group_idx])
         self._request_trackers[request.request_id] = (main_block_ids, indexer_block_ids)
-        _ov_write('alloc', req=request.request_id, dp=self.vllm_config.parallel_config.data_parallel_rank, block_size=self.main_block_size, slots=main_block_ids, tokens=request.num_tokens, hashes=[h if isinstance(h,str) else h.hex() for h in request.block_hashes])
+        prompt_tokens = len(request.prompt_token_ids)
+        bs = self.main_block_size
+        local_hit_tokens = prompt_tokens - num_external_tokens
+        local_hit_pages = local_hit_tokens // bs
+        prompt_full_pages = prompt_tokens // bs
+        block_hashes = request.block_hashes
+        decode_hit_pages = 0
+        prompt_hit_pages = 0
+        for i in range(local_hit_pages):
+            prev = self._slot_origin.get(main_block_ids[i])
+            if prev is not None and prev[0] == block_hashes[i]:
+                if prev[1] == "decode":
+                    decode_hit_pages += 1
+                else:
+                    prompt_hit_pages += 1
+        for i in range(local_hit_pages, min(prompt_full_pages, len(block_hashes), len(main_block_ids))):
+            self._slot_origin[main_block_ids[i]] = (block_hashes[i], "prompt")
+        self._req_prompt_full_pages[request.request_id] = prompt_full_pages
+        hit_rec = {
+            "t": _ov_time.time(),
+            "req": get_external_request_id(request.request_id),
+            "host": self.side_channel_host,
+            "dp": self._dp_rank,
+            "prompt_tokens": prompt_tokens,
+            "prompt_pages": prompt_full_pages,
+            "local_hit_tokens": local_hit_tokens,
+            "local_hit_pages": local_hit_pages,
+            "decode_hit_pages": decode_hit_pages,
+            "prompt_hit_pages": prompt_hit_pages,
+            "ext_tokens": num_external_tokens,
+        }
+        self._dram_hit_fp.write(_ov_json.dumps(hit_rec, separators=(",", ":")) + "\n")
+        if _OV_WRITE_FULL_BLOCKS:
+            _ov_write('alloc', req=request.request_id, dp=self._dp_rank, block_size=bs, slots=main_block_ids, tokens=request.num_tokens, local_hit_tokens=local_hit_tokens, decode_hit_pages=decode_hit_pages, hashes=[h if isinstance(h,str) else h.hex() for h in block_hashes])
         dspark_context_descriptor = None
         dspark_draft_block_ids_by_group = None
         if getattr(self, "_dspark_context_groups", ()):
@@ -446,6 +491,7 @@ class SFAPDRD2HScheduler:
             remote_pcp_size=self.vllm_config.parallel_config.prefill_context_parallel_size,
             remote_dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
             remote_cached_tokens=request.num_computed_tokens,
+            _dram_hit=hit_rec,
         )
         if dspark_context_descriptor is not None:
             kv_transfer_params["dspark_context_generation"] = dspark_context_descriptor.generation
@@ -519,7 +565,14 @@ class SFAPDRD2HScheduler:
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        _ov_write('finish', req=request.request_id, dp=self.vllm_config.parallel_config.data_parallel_rank, tokens=request.num_tokens, hashes=[h if isinstance(h,str) else h.hex() for h in request.block_hashes], slots=list(block_ids[self.main_group_idx]))
+        main_slots = block_ids[self.main_group_idx]
+        prompt_full_pages = self._req_prompt_full_pages.pop(request.request_id, None)
+        if prompt_full_pages is not None:
+            hashes = request.block_hashes
+            for i in range(prompt_full_pages, min(len(hashes), len(main_slots))):
+                self._slot_origin[main_slots[i]] = (hashes[i], "decode")
+        if _OV_WRITE_FULL_BLOCKS:
+            _ov_write('finish', req=request.request_id, dp=self._dp_rank, tokens=request.num_tokens, hashes=[h if isinstance(h,str) else h.hex() for h in request.block_hashes], slots=list(main_slots))
         if request.request_id in self._dspark_pending_recv:
             # Let the existing rendezvous and reads drain naturally. vLLM
             # retains the KV blocks; retain the connector's destinations too.
@@ -531,14 +584,16 @@ class SFAPDRD2HScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         completed = set(connector_output.finished_recving or ())
         self._dspark_pending_recv.difference_update(completed)
-        for rid in completed:
-            _ov_write('ready', req=rid)
+        if _OV_WRITE_FULL_BLOCKS:
+            for rid in completed:
+                _ov_write('ready', req=rid)
         for request_id in completed & self._deferred_finished_req_ids:
             self._cleanup_finished_request(request_id)
 
     def _cleanup_finished_request(self, request_id: str) -> None:
         # vLLM owns the block lifecycle; the connector only drops its lookup.
         self._request_trackers.pop(request_id, None)
+        self._req_prompt_full_pages.pop(request_id, None)
         getattr(self, "_dspark_context_requests", {}).pop(request_id, None)
         self._reqs_need_recv.discard(request_id)
         self._dspark_pending_recv.discard(request_id)
@@ -686,6 +741,7 @@ class SFAPDRD2HScheduler:
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
+        self._dram_hit_fp.close()
         with self._metaserver_lock:
             futures = list(self._metaserver_futures.values())
             timers = list(self._metaserver_retry_timers.values())

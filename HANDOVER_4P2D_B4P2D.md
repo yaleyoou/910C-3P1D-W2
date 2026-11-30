@@ -111,9 +111,9 @@
 |---|---|---|
 | `AGENTX_REUSE_DECODED` | `1` | 开启闭环解码 token 复用，向 D 请求 `return_token_ids: true` 获取真实解码出的整数 token IDs |
 | `AGENTX_REUSE_POLICY` | `spec` | **统一 Preserved Thinking 拼接规则**：当下一轮原始前缀完全包含上一轮（`H_shared == len(P_raw_t)`）时，令 `Prompt_{t+1} = (Prompt_t + Y_t) + DeltaU_{t+1}`（把上一轮真实 `prompt + 解码输出 Y_t` 原样保留，再拼上本轮新增用户/工具尾段 `DeltaU`，若 `DeltaU` 为空取原始末尾 64 tok）；若总长超限先裁 `DeltaU`，仍超则回退 `P_raw_{t+1}`；若发生上下文回退（`H_shared < len(P_raw_t)`）直接用 `P_raw_{t+1}` |
-| `AGENTX_OUT_SCALE` | `2.0` | 非零目标输出长度先乘以 `2.0`（模拟更重思维链输出） |
+| `AGENTX_OUT_SCALE` | `3.0` | 非零目标输出长度先乘以 `3.0`（模拟更重思维链输出；历史 `r1` 初版曾用 `2.0`） |
 | `AGENTX_OUT_MIN` | `1024` | 非零输出缩放后下限钳位为 `1024` tokens |
-| `AGENTX_OUT_MAX` | `4096` | 非零输出缩放后上限钳位为 `4096` tokens（即 `target_out = min(4096, max(1024, round(raw_out * 2)))`，原 `out<=0` 钳位为 `1`） |
+| `AGENTX_OUT_MAX` | `10240` | 非零输出缩放后上限钳位为 `10240` tokens（即 `target_out = min(10240, max(1024, round(raw_out * 3)))`，原 `out<=0` 钳位为 `1`；历史 `r1` 初版曾用 `4096`） |
 | `AGENTX_MAX_SEQ_TOKENS` | `253952` | 单条请求 `len(prompt) + target_out <= 253,952` 安全护栏（比 `max_model_len=256000` 留出 2048 tokens 余量） |
 | `AGENTX_STRICT_TOKEN_IDS` | `1` | **严格校验**：强制服务端在 SSE `choices[].token_ids` 返回精确整数 token ID 且总数严格等于 `target_out`（禁止本地 tokenizer 近似回退）；TTFT、ITL 和流式输出吞吐严格锚定在非空 `token_ids` 帧上 |
 | `AGENTX_SNAPSHOT_SECS` | `3600,5400,7200` | 在发压第 **1h（3600s）、1.5h（5400s）、2h（7200s）** 自动落盘中间统计快照，便于观察稳态漂移与对比 |
@@ -195,7 +195,7 @@ cat runs/B4P2D/agentx_r1_d7200_c128/perf/p1/detailed-report-window.md
 
 逐项核对以下 6 点即算交付合格：
 1. **容器已清空**：6 台节点均无残留 `glm52-3p1d` 容器（`agentx.sh` 跑完会自动执行 `node.sh down`）。
-2. **零失败 / 严格契约**：`失败请求 = 0`，`thinking_replay` 显示 `policy=spec, out_scale=2.0, out_min=1024, out_max=4096, max_seq=253952, strict_token_ids=True`，`来源` 100% 为 `vllm_return_token_ids`。
+2. **零失败 / 严格契约**：`失败请求 = 0`，`thinking_replay` 显示 `policy=spec, out_scale=3.0, out_min=1024, out_max=10240, max_seq=253952, strict_token_ids=True`，`来源` 100% 为 `vllm_return_token_ids`。
 3. **拓扑与配额吻合**：报告顶部显示 `4P(DP2xTP8)+2D(DP4xTP4)`、`总预算 3840 GiB`（P Store `2560 GiB` + D Store `256 GiB` + D Sparse `1024 GiB`），以及确认 `params.json` 中的 `p_prefix_cache` 最终取值。
 4. **双 D 与 4P 均正常承压**：`per-P.json` 中 P1–P4 均有查询量与 Store 占用；双 D（D1/D2）8 个 DP 均有解码请求与 KV 占用。
 5. **三份中间快照齐全**：确认 `agentx-client/snapshot_3600s.json`、`snapshot_5400s.json`、`snapshot_7200s.json` 均非空可读。

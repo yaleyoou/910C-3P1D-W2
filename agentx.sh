@@ -17,9 +17,9 @@ SSH_D=${SSH_D:-${SSH_D1:-}}
 if [[ ${AGENTX_BENCH_SPEC:-0} == 1 ]]; then
   export AGENTX_REUSE_DECODED=${AGENTX_REUSE_DECODED:-1}
   export AGENTX_REUSE_POLICY=${AGENTX_REUSE_POLICY:-spec}
-  export AGENTX_OUT_SCALE=${AGENTX_OUT_SCALE:-2.0}
+  export AGENTX_OUT_SCALE=${AGENTX_OUT_SCALE:-3.0}
   export AGENTX_OUT_MIN=${AGENTX_OUT_MIN:-1024}
-  export AGENTX_OUT_MAX=${AGENTX_OUT_MAX:-4096}
+  export AGENTX_OUT_MAX=${AGENTX_OUT_MAX:-10240}
   export AGENTX_MAX_SEQ_TOKENS=${AGENTX_MAX_SEQ_TOKENS:-253952}
   export AGENTX_STRICT_TOKEN_IDS=${AGENTX_STRICT_TOKEN_IDS:-1}
   export AGENTX_SNAPSHOT_SECS=${AGENTX_SNAPSHOT_SECS:-3600,5400,7200}
@@ -214,6 +214,10 @@ for group in "${groups[@]}"; do
   python3 tools/export_detailed_metrics.py "$pout" --scope window --dlog "$pout/d-kv-summary.log" --markdown | write_root "$pout/detailed-report-window.md" || true
   python3 tools/export_detailed_metrics.py "$pout" --dlog "$pout/d-kv-summary.log" --json | write_root "$pout/detailed-metrics.json" || true
   python3 tools/export_detailed_metrics.py "$pout" --dlog "$pout/d-kv-summary.log" --csv | write_root "$pout/detailed-metrics.csv" || true
+  test -s "$pout/logs/d-dram-hits.jsonl" || { echo "Missing Scheme-1 hit log: $pout/logs/d-dram-hits.jsonl (check dhook sync)" >&2; exit 1; }
+  python3 tools/analyze_d_dram_hits.py "$pout" | write_root "$pout/d-dram-hits-report.md"
+  python3 tools/analyze_d_dram_hits.py "$pout" --json | write_root "$pout/d-dram-hits-report.json"
+  bash watch.sh --once --run "$pout" --save "$pout/watch-final" >/dev/null
   done_runs=()
   seen=" "
   for g in F1 F5 F2 F3 F4 EC1 ES1 EJ1 $(awk '$1 !~ /^#/ && $1 != "case" {print $1}' cases.tsv); do
@@ -229,5 +233,7 @@ for group in "${groups[@]}"; do
   echo "Result MD:    $pout/result.md"
   echo "Window MD:    $pout/result-window.md"
   echo "Detailed MD:  $pout/detailed-report.md"
+  echo "DRAM Hits MD: $pout/d-dram-hits-report.md"
+  echo "Watch Final:  $pout/watch-final.txt"
   echo "Summary MD:   $base/runs/summary_${run_tag}.md"
 done

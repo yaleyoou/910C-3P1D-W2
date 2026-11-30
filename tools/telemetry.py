@@ -16,12 +16,35 @@ endpoints = {s: f'http://{ip[s]}:{8200 if s in d_roles else 8100}/metrics' for s
 endpoints['master'] = f'http://{ip["P1"]}:50089/metrics'
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+ENGINE_LABEL_RE = re.compile(r'engine="(\d+)"')
+
 def values(text, name, label=None):
     result=[]
     for line in text.splitlines():
         if line.split('{',1)[0].split(' ',1)[0] != name: continue
         if label is None or label in line: result.append(float(line.rsplit(' ',1)[-1]))
     return result
+
+def values_by_engine(text, name, n_dp, label=None):
+    slots = [0.0] * n_dp
+    seen = set()
+    for line in text.splitlines():
+        if line.split('{',1)[0].split(' ',1)[0] != name: continue
+        if label is not None and label not in line: continue
+        m = ENGINE_LABEL_RE.search(line)
+        if m is None:
+            if n_dp > 1:
+                raise ValueError(f'missing numeric engine label for multi-DP metric {name}: {line}')
+            idx = 0
+        else:
+            idx = int(m.group(1))
+        if idx in seen:
+            raise ValueError(f'duplicate engine={idx} sample for {name}: {line}')
+        if idx >= len(slots):
+            slots.extend([0.0] * (idx + 1 - len(slots)))
+        slots[idx] = float(line.rsplit(' ',1)[-1])
+        seen.add(idx)
+    return slots, len(seen)
 
 def required(text,name,label=None):
     v=values(text,name,label)
@@ -69,28 +92,40 @@ def scrape(role):
         return gauges
     if role in d_roles:
         # Under multi-DP (--data-parallel-size > 1), Prometheus multiprocess gauges may be
-        # absent at cold idle until the first scheduler step calls .set(); treat absent as 0.0.
-        kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')
-        dp_run=values(data,'vllm:num_requests_running')
-        dp_wait=values(data,'vllm:num_requests_waiting')
-        dp_cap=values(data,'vllm:num_requests_waiting_by_reason','reason="capacity"')
-        return {'capacity':sum(dp_cap) if dp_cap else 0.0,
+        # absent at cold idle until the first scheduler step calls .set(); index strictly by engine label.
+        d_dp = int(os.environ.get('D_DP', '1'))
+        kv, kv_n = values_by_engine(data, 'vllm:kv_cache_usage_perc', d_dp)
+        if kv_n == 0:
+            kv, kv_n = values_by_engine(data, 'vllm:gpu_cache_usage_perc', d_dp)
+        dp_run, _ = values_by_engine(data, 'vllm:num_requests_running', d_dp)
+        dp_wait, _ = values_by_engine(data, 'vllm:num_requests_waiting', d_dp)
+        dp_cap, _ = values_by_engine(data, 'vllm:num_requests_waiting_by_reason', d_dp, 'reason="capacity"')
+        dp_q, _ = values_by_engine(data, 'vllm:prefix_cache_queries_total', d_dp)
+        dp_h, _ = values_by_engine(data, 'vllm:prefix_cache_hits_total', d_dp)
+        return {'capacity':sum(dp_cap),
                 'kv_usage':(sum(kv)/len(kv)) if kv else 0.0,
-                'running':sum(dp_run) if dp_run else 0.0,
-                'waiting':sum(dp_wait) if dp_wait else 0.0,
+                'running':sum(dp_run),
+                'waiting':sum(dp_wait),
+                'query':sum(dp_q),
+                'local_hit':sum(dp_h),
                 'dp_running':dp_run,
                 'dp_waiting':dp_wait,
                 'dp_capacity':dp_cap,
-                'dp_kv_usage':kv}
+                'dp_kv_usage':kv,
+                'dp_query':dp_q,
+                'dp_local_hit':dp_h}
     res={key:required(data,'vllm:'+name) for key,name in {
         'query':'prefix_cache_queries_total',
         'local_hit':'prefix_cache_hits_total','ext_hit':'external_prefix_cache_hits_total'}.items()}
     res['ext_query']=optional(data,'vllm:external_prefix_cache_queries_total')
-    p_run=values(data,'vllm:num_requests_running')
-    p_wait=values(data,'vllm:num_requests_waiting')
-    p_kv=values(data,'vllm:kv_cache_usage_perc') or values(data,'vllm:gpu_cache_usage_perc')
-    res['waiting']=sum(p_wait) if p_wait else 0.0
-    res['running']=sum(p_run) if p_run else 0.0
+    p_dp = int(os.environ.get('P_DP', '1'))
+    p_run, _ = values_by_engine(data, 'vllm:num_requests_running', p_dp)
+    p_wait, _ = values_by_engine(data, 'vllm:num_requests_waiting', p_dp)
+    p_kv, p_kv_n = values_by_engine(data, 'vllm:kv_cache_usage_perc', p_dp)
+    if p_kv_n == 0:
+        p_kv, _ = values_by_engine(data, 'vllm:gpu_cache_usage_perc', p_dp)
+    res['waiting']=sum(p_wait)
+    res['running']=sum(p_run)
     res['kv_usage']=(sum(p_kv)/len(p_kv)) if p_kv else 0.0
     res['dp_running']=p_run
     res['dp_waiting']=p_wait
