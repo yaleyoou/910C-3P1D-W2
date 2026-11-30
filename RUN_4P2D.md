@@ -15,7 +15,7 @@
 | P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
 | P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
 | P / D 单 DP 并发与捕图 | `--max-num-seqs 20`（2D×4DP=**160 decode 槽**，4P×2DP=**160 prefill 槽**）；D 端 `cudagraph_capture_sizes=[1, 2, 4, 8, 16, 20]` |
-| P / D 的 HBM 利用率上限 | `--gpu-memory-utilization 0.85`（对应 `MEM_FRACTION_STATIC=0.85`） |
+| P / D 的 HBM 利用率上限 | P 侧 `--gpu-memory-utilization 0.9`，D 侧 `--gpu-memory-utilization 0.85` |
 | Mooncake Store（P 侧） | **每台 P 1024 GiB (1 TiB)**，四台合计 **4096 GiB (4 TiB)**；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
 | D 的 HiSparse 主 KV 池 | **每 DP 256 GiB**，每台 D（DP4）**1024 GiB (1 TiB)**，两台合计 **2048 GiB (2 TiB)**；`keep_device_kv_cache=false`，`--watermark 0.1` |
 | D 的 Mooncake Store | 0 GiB |
@@ -31,7 +31,7 @@
 |---|---|
 | P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
 | P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
-| P / D 的 HBM 利用率上限 | `--gpu-memory-utilization 0.85`（对应 `MEM_FRACTION_STATIC=0.85`） |
+| P / D 的 HBM 利用率上限 | P 侧 `--gpu-memory-utilization 0.9`，D 侧 `--gpu-memory-utilization 0.85` |
 | Mooncake Store | 每台 P 384 GiB，四台合计 1536 GiB；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
 | D 的 HiSparse 主 KV 池 | 每 DP 192 GiB，每台 768 GiB，两台合计 1536 GiB；`keep_device_kv_cache=false`，`--watermark 0.1` |
 | D 的 Mooncake Store | 0 GiB |
@@ -39,7 +39,7 @@
 两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
 组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
 
-在 P1（`.27`）的 Bash 中整段粘贴下面的命令。它沿用现有六节点 `cluster.env`，更新脚本并同步，启动 128 并发、10800 秒的正式回放。每次运行按时间生成独立的 trial 目录。3 小时发压窗口结束后，客户端等待在途请求完成。
+在 P1（`.27`）的 Bash 中整段粘贴下面的命令。它沿用现有六节点 `cluster.env`，更新脚本并同步，启动 160 并发、14400 秒（4 小时）的 `B4P2D_6T` 正式回放。每次运行按时间生成独立的 trial 目录。4 小时发压窗口结束后，客户端等待在途请求完成。
 
 ```bash
 (
@@ -54,16 +54,16 @@
   git checkout FETCH_HEAD -- "${files[@]}"
   bash sync_code.sh
   export AGENTX_BENCH_SPEC=1
-  export AGENTX_SNAPSHOT_SECS=3600,5400,7200,10800
-  trial="r3h_$(date +%Y%m%d_%H%M%S)"
-  bash agentx.sh B4P2D_3T "$trial" 10800 128
+  export AGENTX_SNAPSHOT_SECS=3600,7200,10800,14400
+  trial="r4h_$(date +%Y%m%d_%H%M%S)"
+  bash agentx.sh B4P2D_6T "$trial" 14400 160
 )
 ```
 
 如需先做 120 秒、32 并发冒烟，把上面最后一条 `bash agentx.sh` 命令替换为下行。在另一终端用 `bash logs.sh p1` 查看 `Available KV cache memory` 和 `NPU KV cache size`，确认 P 端支持配置的 256000 token 上下文。
 
 ```bash
-  bash agentx.sh B4P2D_3T "smoke_$trial" 120 32
+  bash agentx.sh B4P2D_6T "smoke_$trial" 120 32
 ```
 
 ---
