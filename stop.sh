@@ -19,6 +19,7 @@ if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); fi
 roles+=(d)
 hosts+=("${SSH_D:-$D}")
 if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); fi
+if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); fi
 n_nodes=${#roles[@]}
 
 dkr=(docker)

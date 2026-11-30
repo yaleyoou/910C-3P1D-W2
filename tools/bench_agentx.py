@@ -34,7 +34,7 @@ assert os.environ['ROLE'] == 'p1'
 assert Path(trace_rel).is_file(), f'Trace file not found inside container: {trace_rel}'
 
 active_p = [r for r in ('P1', 'P2', 'P3', 'P4') if os.environ.get(r)]
-active_d = [r for r in ('D', 'D2') if os.environ.get(r)]
+active_d = [r for r in ('D', 'D2', 'D3') if os.environ.get(r)]
 active_roles = active_p + active_d
 
 # Wait up to 300s for active nodes' Mooncake Store segments (including delayed store_d) to register
@@ -68,8 +68,8 @@ else:
     'sparse': int(os.environ['SPARSE']),
     'p_dp': int(os.environ.get('P_DP', '1')),
     'd_dp': int(os.environ.get('D_DP', '1')),
-    'p_max_num_seqs': int(os.environ.get('P_MAX_NUM_SEQS', '20')),
-    'd_max_num_seqs': int(os.environ.get('D_MAX_NUM_SEQS', '20')),
+    'p_max_num_seqs': int(os.environ['P_MAX_NUM_SEQS']),
+    'd_max_num_seqs': int(os.environ['D_MAX_NUM_SEQS']),
     'indexer_kv_dtype': os.environ.get('INDEXER_KV_DTYPE', 'bf16'),
     'p_prefix_cache': int(os.environ.get('P_PREFIX_CACHE', '1')),
     'p_max_num_batched_tokens': int(os.environ.get('P_MAX_NUM_BATCHED_TOKENS', '4096')),

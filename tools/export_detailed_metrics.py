@@ -331,7 +331,7 @@ def extract_run(
         s_hi = samples[-1]
 
     ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
-    ds_roles = [d for d in ("D", "D2") if d in before] or (["D"] if "D" in before else [])
+    ds_roles = [d for d in ("D", "D2", "D3") if d in before] or (["D"] if "D" in before else [])
     p_count = g.get("p_count", len(ps))
     d_count = g.get("d_count", len(ds_roles) or 1)
     p_dp = g.get("p_dp", 1)
@@ -506,6 +506,10 @@ def extract_run(
     p_store_cap = g["ps"] * p_count
     d_store_cap = g["ds"] * d_count
     d_sparse_total_cap = g["sparse"] * d_dp * d_count
+    p_max_num_seqs = int(g["p_max_num_seqs"]) if "p_max_num_seqs" in g else None
+    d_max_num_seqs = int(g["d_max_num_seqs"]) if "d_max_num_seqs" in g else None
+    p_total_slots = (p_count * p_dp * p_max_num_seqs) if p_max_num_seqs is not None else None
+    d_total_slots = (d_count * d_dp * d_max_num_seqs) if d_max_num_seqs is not None else None
 
     return {
         "run_path": str(pdir),
@@ -517,6 +521,10 @@ def extract_run(
         "d_count": d_count,
         "p_dp": p_dp,
         "d_dp": d_dp,
+        "p_max_num_seqs": p_max_num_seqs,
+        "d_max_num_seqs": d_max_num_seqs,
+        "p_total_slots": p_total_slots,
+        "d_total_slots": d_total_slots,
         "p_prefix_cache": g.get("p_prefix_cache", 1),
         "p_max_num_batched_tokens": g.get("p_max_num_batched_tokens", 4096),
         "quota": {
@@ -558,10 +566,12 @@ def extract_run(
             "client_inflight_bs_max": inflight["max"],
             "p_running_bs_mean": p_bs_mean,
             "p_running_bs_max": p_bs_max,
+            "p_slot_util_mean_pct": (100.0 * p_bs_mean / p_total_slots) if (p_bs_mean is not None and p_total_slots) else None,
             "p_running_bs_source": p_bs_source,
             "d_running_bs_mean": d_bs_mean,
             "d_running_bs_p95": d_bs_p95,
             "d_running_bs_max": d_bs_max,
+            "d_slot_util_mean_pct": (100.0 * d_bs_mean / d_total_slots) if (d_bs_mean is not None and d_total_slots) else None,
             "d_running_bs_per_dp_mean": (d_bs_mean / (d_dp * d_count)) if d_bs_mean is not None else None,
             "d_running_bs_source": d_bs_source,
             "p_waiting_mean": p_wait_tot["mean"],
@@ -684,10 +694,15 @@ def render_single_markdown(r: dict) -> str:
     kv = r["d_kv_and_indexer"]
 
     d_cnt = r.get("d_count", 1)
+    slots_note = (
+        f" | **P/D 物理槽**：`{r['p_total_slots']} (seq={r['p_max_num_seqs']}) / {r['d_total_slots']} (seq={r['d_max_num_seqs']})`"
+        if r.get("p_total_slots") and r.get("d_total_slots")
+        else ""
+    )
     out = [
         f"# 详细性能与双池占用报告：{r['case']}（{r['topology']}）",
         "",
-        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}` | **P 本地 HBM APC**：`{'ON' if r.get('p_prefix_cache', 1) else 'OFF'}` | **P Chunked Prefill**：`{r.get('p_max_num_batched_tokens', 4096)}`",
+        f"- **目录**：`{r['run_path']}` | **Workload**：`{r['kind']}` | **口径**：`{r['scope']}` | **P 本地 HBM APC**：`{'ON' if r.get('p_prefix_cache', 1) else 'OFF'}` | **P Chunked Prefill**：`{r.get('p_max_num_batched_tokens', 4096)}`{slots_note}",
         f"- **配额**：P Store `{q['p_store_per_node_gib']} GiB × {r['p_count']} = {q['p_store_total_gib']} GiB` | D Store `{q.get('d_store_per_node_gib', q['d_store_gib'])} GiB × {d_cnt} = {q['d_store_gib']} GiB` | D Sparse `{q['d_sparse_per_dp_gib']} GiB × {r['d_dp']} DP × {d_cnt} D = {q['d_sparse_total_gib']} GiB` | **总预算 `{q['total_budget_gib']} GiB`**",
     ]
     tr = r.get("thinking_replay")
@@ -730,6 +745,8 @@ def render_single_markdown(r: dict) -> str:
             f"**`{kv['indexer_used_peak_per_dp_gib']:.2f}` / `{kv['indexer_used_peak_total_logical_gib']:.2f} GiB`** | "
             f"单 die 可用 HBM `{fmt(kv['hbm_avail_per_die_gib'], '.2f', ' GiB')}`，分配利用率 `{fmt(kv['indexer_hbm_alloc_util_pct'], '.1f', '%')}`，跑满 HBM 需 `{fmt(kv['dram_needed_to_fill_hbm_per_dp_gib'], '.0f', ' GiB/DP')}` DRAM |"
         )
+    p_slot_note = f" ({b['p_slot_util_mean_pct']:.1f}% of {r['p_total_slots']} 槽)" if (b.get("p_slot_util_mean_pct") is not None and r.get("p_total_slots")) else ""
+    d_slot_note = f", {b['d_slot_util_mean_pct']:.1f}% of {r['d_total_slots']} 槽" if (b.get("d_slot_util_mean_pct") is not None and r.get("d_total_slots")) else ""
     out += [
         "",
         "## 1. 吞吐（Throughput）与延迟分位（TTFT / TPOT / ITL / E2E）",
@@ -747,8 +764,8 @@ def render_single_markdown(r: dict) -> str:
         "## 2. P / D 实际 Running Batch、排队、前缀命中率与 Mooncake 淘汰",
         "| 维度 | 均值 | P95 | 峰值 | 来源 / 说明 |",
         "|---|---:|---:|---:|---|",
-        f"| **P Running Batch（合计）** | **{fmt(b['p_running_bs_mean'], '.2f')}** | - | **{fmt(b['p_running_bs_max'], '.0f')}** | `{b['p_running_bs_source']}` |",
-        f"| **D Running Batch（整机合计 / 单DP均）** | **{fmt(b['d_running_bs_mean'], '.2f')}** ({fmt(b['d_running_bs_per_dp_mean'], '.2f')}/DP) | {fmt(b['d_running_bs_p95'], '.1f')} | **{fmt(b['d_running_bs_max'], '.0f')}** | `{b['d_running_bs_source']}` |",
+        f"| **P Running Batch（合计）** | **{fmt(b['p_running_bs_mean'], '.2f')}**{p_slot_note} | - | **{fmt(b['p_running_bs_max'], '.0f')}** | `{b['p_running_bs_source']}` |",
+        f"| **D Running Batch（整机合计 / 单DP均）** | **{fmt(b['d_running_bs_mean'], '.2f')}** ({fmt(b['d_running_bs_per_dp_mean'], '.2f')}/DP{d_slot_note}) | {fmt(b['d_running_bs_p95'], '.1f')} | **{fmt(b['d_running_bs_max'], '.0f')}** | `{b['d_running_bs_source']}` |",
         f"| **P 平均排队数（合计）** | **{fmt(b['p_waiting_mean'], '.2f')}** | - | {fmt(b['p_waiting_max'], '.0f')} | 全部活跃 P 节点之和 |",
         f"| **D 总排队数 / 容量等待数** | {fmt(b['d_waiting_mean'], '.2f')} / **{fmt(b['d_capacity_wait_mean'], '.2f')}** | - | {fmt(b['d_waiting_max'], '.0f')} / {fmt(b['d_capacity_wait_max'], '.0f')} | `reason=capacity` 为 vLLM 普通调度等待队列（含 KV 水位/块不足与并发槽满等待） |",
         f"| **P 合计前缀命中率（总 = 本地 + Store）** | **{pc['total_hit_pct']:.2f}%** | - | - | 本地 HBM `{pc['local_hit_pct']:.2f}%` + Mooncake Store `{pc['ext_hit_pct']:.2f}%` |",

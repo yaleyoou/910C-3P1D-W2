@@ -474,10 +474,13 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
                 http_targets.append((k, f"http://{env[k]}:8100/health"))
         d1_ip = env.get("D") or env.get("D1") or ""
         d2_ip = env.get("D2") or ""
+        d3_ip = env.get("D3") or ""
         if d1_ip:
             http_targets.append(("D1", f"http://{d1_ip}:8200/health"))
         if d2_ip:
             http_targets.append(("D2", f"http://{d2_ip}:8200/health"))
+        if d3_ip:
+            http_targets.append(("D3", f"http://{d3_ip}:8200/health"))
         if env.get("P1"):
             http_targets.append(("Prx", f"http://{env['P1']}:8300/healthcheck"))
     health = check_all_http(http_targets)
@@ -518,7 +521,7 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
     p_dp = int(params.get("p_dp", run_env.get("P_DP") or 1))
     d_dp = int(params.get("d_dp", run_env.get("D_DP") or 1))
     p_cnt = int(params.get("p_count") or sum(1 for k in ("P1", "P2", "P3", "P4") if run_env.get(k)))
-    d_cnt = max(1, int(params.get("d_count") or sum(1 for k in ("D", "D2") if (run_env.get(k) or (k == "D" and run_env.get("D1"))))))
+    d_cnt = max(1, int(params.get("d_count") or sum(1 for k in ("D", "D2", "D3") if (run_env.get(k) or (k == "D" and run_env.get("D1"))))))
     q_ds, q_sp, q_ps = lookup_case_quota(case_name)
     p_store_cfg = int(params.get("ps") if "ps" in params else (q_ps if q_ps is not None else int(run_env.get("P_STORE") or 64)))
     d_store_cfg = int(params.get("ds") if "ds" in params else (q_ds if q_ds is not None else 0))
@@ -873,7 +876,7 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
 
     # --- Telemetry-derived values for Row 1 Right, Row 2, Row 3 ---
     ps = [k for k in ("P1", "P2", "P3", "P4") if m and k in m]
-    ds_roles = ([k for k in ("D", "D2") if k in m] or (["D"] if "D" in m else [])) if m else []
+    ds_roles = ([k for k in ("D", "D2", "D3") if k in m] or (["D"] if "D" in m else [])) if m else []
     d_cnt_eff = max(1, len(ds_roles)) if ds_roles else d_cnt
     telem_age_s = max(0, int(time.time() - float(m["time"]))) if (m and "time" in m and not is_finished) else 0
 
@@ -951,7 +954,7 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
     right1_box = render_box("Latency & Prefix Hit Rate", right1_rows, rw)
 
     # --- Row 2 & Row 3 calculations ---
-    p_max_seqs = int(params.get("p_max_num_seqs") or run_env.get("P_MAX_NUM_SEQS") or 20)
+    p_max_seqs = int(params.get("p_max_num_seqs") or run_env.get("P_MAX_NUM_SEQS") or 4)
     d_max_seqs = int(params.get("d_max_num_seqs") or run_env.get("D_MAX_NUM_SEQS") or 20)
     p_max_slots = max(1, (len(ps) or p_cnt) * p_dp * p_max_seqs)
     d_max_slots = max(1, d_cnt_eff * d_dp * d_max_seqs)

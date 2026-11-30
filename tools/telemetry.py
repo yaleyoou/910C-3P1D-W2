@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 p_roles = [s for s in ('P1', 'P2', 'P3', 'P4') if os.environ.get(s)]
-d_roles = [s for s in ('D', 'D2') if os.environ.get(s)]
+d_roles = [s for s in ('D', 'D2', 'D3') if os.environ.get(s)]
 roles = p_roles + d_roles
 ip = {s: os.environ[s] for s in roles}
 endpoints = {s: f'http://{ip[s]}:{8200 if s in d_roles else 8100}/metrics' for s in roles}
@@ -133,7 +133,7 @@ def scrape(role):
     return res
 
 def sample():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
         data=dict(zip(endpoints,pool.map(scrape,endpoints)))
     data['time']=time.time()
     return data

@@ -6,40 +6,20 @@
 > - **全集群对称预算**：`6 × 640 GiB = 3,840 GiB (3.75 TiB)`（`2,816 GiB Mooncake Store + 1,024 GiB HiSparse`）
 > - **精度与回放契约**：主 KV `bfloat16`、Indexer K `bf16`；`AGENTX_BENCH_SPEC=1` 自动启用 Preserved Thinking 统一契约（`reuse=spec`、`out=min(10240,max(1024,raw*3))`、`max_seq=253952`、`strict-token-ids`、`3600/5400/7200s` 快照）。
 
-## 6 TiB 配额组 `B4P2D_6T`（P 每机 1 TiB Store + D 每 DP 256 GiB HiSparse，max-num-seqs=20）
+## 双组 3h 6 TiB 对标实验（`G1_4P2D_SHORT` + `G2_3P3D_LONG`）
 
-沿用已有的六节点 `cluster.env`，四台 P 为 `DP2 × TP8`，两台 D 为 `DP4 × TP4`，Indexer K 为 BF16。
+两组公共基线：6 台 Atlas 800T A3（96 Die，驱动 `26.1.3`），每机 Host DRAM 预算 `1,024 GiB`（共 `6,144 GiB = 6 TiB`），`D_STORE=0`，P `DP2×TP8` / `--max-num-seqs 4` / `chunk=8192` / `apc=ON` / `HBM=0.90`，D `DP4×TP4` / `--max-num-seqs 20`（`cudagraph=[1,2,4,8,16,20]`）/ `256 GiB/DP` / `keep_device_kv_cache=false` / `watermark=0.1` / `HBM=0.85`，Indexer K `bf16`，Mooncake 淘汰 `0.9/0.05`，回放 `10800s (3h)` / `hard_stop=0` / 快照 `3600,7200,10800` / `reuse_policy=spec` / `max_seq=253952` / `strict_ids=1`。
 
-| 配置 | 生效值 |
-|---|---|
-| P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
-| P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
-| P / D 单 DP 并发与捕图 | `--max-num-seqs 20`（2D×4DP=**160 decode 槽**，4P×2DP=**160 prefill 槽**）；D 端 `cudagraph_capture_sizes=[1, 2, 4, 8, 16, 20]` |
-| P / D 的 HBM 利用率上限 | P 侧 `--gpu-memory-utilization 0.9`，D 侧 `--gpu-memory-utilization 0.85` |
-| Mooncake Store（P 侧） | **每台 P 1024 GiB (1 TiB)**，四台合计 **4096 GiB (4 TiB)**；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
-| D 的 HiSparse 主 KV 池 | **每 DP 256 GiB**，每台 D（DP4）**1024 GiB (1 TiB)**，两台合计 **2048 GiB (2 TiB)**；`keep_device_kv_cache=false`，`--watermark 0.1` |
-| D 的 Mooncake Store | 0 GiB |
-| AgentX Preserved Thinking | `AGENTX_BENCH_SPEC=1`：`reuse=spec`、`out_scale=3.0`、`out_min=1024`、`out_max=10240`、`max_seq=253952`、`strict_ids=1` |
+| 维度 | 组 1：`G1_4P2D_SHORT` | 组 2：`G2_3P3D_LONG` |
+|---|---|---|
+| 拓扑与 Case | `4P2D`（`B4P2D_6T`） | `3P3D`（`B3P3D_6T`） |
+| 6 TiB 分配 | `4 TiB Store + 2 TiB D` | `3 TiB Store + 3 TiB D` |
+| P / D 槽位 | `32 / 160` | `24 / 240` |
+| 并发与输出 | `c=160`，`2.0x [512,8192]` | `c=240`，`3.0x [1024,10240]` |
 
-两池配置配额合计 **6144 GiB (6 TiB)**（`4 TiB P Mooncake Store + 2 TiB D HiSparse DRAM`）。`B4P2D_6T` 在 `cases.tsv` 内自带 `D_max_num_seqs=20` 覆盖，沿用现有 `cluster.env` 即可自动生效。
+### 组 1 启动命令（先跑 `4P2D` 短 Decode）
 
-## 3 TiB 配额组 `B4P2D_3T`
-
-沿用已有的六节点 `cluster.env`，四台 P 为 `DP2 × TP8`，两台 D 为 `DP4 × TP4`，Indexer K 为 BF16。
-
-| 配置 | 生效值 |
-|---|---|
-| P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
-| P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
-| P / D 的 HBM 利用率上限 | P 侧 `--gpu-memory-utilization 0.9`，D 侧 `--gpu-memory-utilization 0.85` |
-| Mooncake Store | 每台 P 384 GiB，四台合计 1536 GiB；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
-| D 的 HiSparse 主 KV 池 | 每 DP 192 GiB，每台 768 GiB，两台合计 1536 GiB；`keep_device_kv_cache=false`，`--watermark 0.1` |
-| D 的 Mooncake Store | 0 GiB |
-
-两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
-组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
-
-在 P1（`.27`）的 Bash 中整段粘贴下面的命令。它沿用现有六节点 `cluster.env`，更新脚本并同步，启动 160 并发、14400 秒（4 小时）的 `B4P2D_6T` 正式回放。每次运行按时间生成独立的 trial 目录。4 小时发压窗口结束后，客户端等待在途请求完成。
+在 P1（`61.28.30.27`）终端执行，先拉取最新脚本、写入 `4P2D` 配置并同步，随后启动 3h `G1_4P2D_SHORT`：
 
 ```bash
 (
@@ -52,19 +32,85 @@
     setup_nodes.sh stop.sh services/ tools/ dhook/ RUN_4P2D.md
   )
   git checkout FETCH_HEAD -- "${files[@]}"
+  cat > cluster.env <<'EOF'
+P1=61.28.30.27
+P2=61.28.30.26
+P3=61.28.30.29
+P4=61.28.30.21
+D=61.28.30.30
+D2=61.28.30.23
+D3=
+IFACE=auto
+MODEL_DIR=/home/caofei/GLM-5.2-w4a8
+IMAGE=sha256:b3c4ed45ab4433bda7a306fdaabdd33481d32df9fd41b54dc0c6066602c34fc6
+P_STORE=1024
+P_DP=2
+D_DP=4
+P_MAX_NUM_SEQS=4
+D_MAX_NUM_SEQS=20
+INDEXER_KV_DTYPE=bf16
+P_PREFIX_CACHE=1
+EOF
   bash sync_code.sh
   export AGENTX_BENCH_SPEC=1
-  export AGENTX_SNAPSHOT_SECS=3600,7200,10800,14400
-  trial="r4h_$(date +%Y%m%d_%H%M%S)"
-  bash agentx.sh B4P2D_6T "$trial" 14400 160
+  export AGENTX_OUT_SCALE=2.0
+  export AGENTX_OUT_MIN=512
+  export AGENTX_OUT_MAX=8192
+  export AGENTX_SNAPSHOT_SECS=3600,7200,10800
+  bash agentx.sh B4P2D_6T g1_4p2d_short 10800 160 data/traces.jsonl
 )
 ```
 
-如需先做 120 秒、32 并发冒烟，把上面最后一条 `bash agentx.sh` 命令替换为下行。在另一终端用 `bash logs.sh p1` 查看 `Available KV cache memory` 和 `NPU KV cache size`，确认 P 端支持配置的 256000 token 上下文。
+### 组 2 启动命令（再跑 `3P3D` 长 Decode）
+
+组 1 完成后在 P1（`61.28.30.27`）终端执行，将 `.21` 由 `P4` 切为 `D3` 并同步，随后启动 3h `G2_3P3D_LONG`：
 
 ```bash
-  bash agentx.sh B4P2D_6T "smoke_$trial" 120 32
+(
+  set -e
+  cd /home/c60040001/yxy/910C-3P1D-W2
+  cat > cluster.env <<'EOF'
+P1=61.28.30.27
+P2=61.28.30.26
+P3=61.28.30.29
+P4=
+D=61.28.30.30
+D2=61.28.30.23
+D3=61.28.30.21
+IFACE=auto
+MODEL_DIR=/home/caofei/GLM-5.2-w4a8
+IMAGE=sha256:b3c4ed45ab4433bda7a306fdaabdd33481d32df9fd41b54dc0c6066602c34fc6
+P_STORE=1024
+P_DP=2
+D_DP=4
+P_MAX_NUM_SEQS=4
+D_MAX_NUM_SEQS=20
+INDEXER_KV_DTYPE=bf16
+P_PREFIX_CACHE=1
+EOF
+  bash sync_code.sh
+  export AGENTX_BENCH_SPEC=1
+  export AGENTX_OUT_SCALE=3.0
+  export AGENTX_OUT_MIN=1024
+  export AGENTX_OUT_MAX=10240
+  export AGENTX_SNAPSHOT_SECS=3600,7200,10800
+  bash agentx.sh B3P3D_6T g2_3p3d_long 10800 240 data/traces.jsonl
+)
 ```
+
+## 3 TiB 配额组 `B4P2D_3T`
+
+沿用已有的六节点 `cluster.env`，四台 P 为 `DP2 × TP8`，两台 D 为 `DP4 × TP4`，Indexer K 为 BF16。
+
+- P 本地 HBM 前缀缓存（`P_PREFIX_CACHE`）：`1`（开启）
+- P chunked prefill 预算（`P_MAX_NUM_BATCHED_TOKENS`）：`8192`
+- P / D HBM 利用率上限（`--gpu-memory-utilization`）：`0.90` / `0.85`
+- Mooncake Store（`P_STORE`）：每台 P `384 GiB`，四台合计 `1536 GiB`；淘汰 `0.9 / 0.05`
+- D HiSparse 主 KV（`SPARSE`）：每 DP `192 GiB`，两台合计 `1536 GiB`；`keep_device_kv_cache=false`，`--watermark 0.1`
+- D Mooncake Store（`D_STORE`）：`0 GiB`
+
+两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。
+组内设置优先于 `cluster.env` 的 P Store、P 前缀缓存和 P token 预算。启动时各 P 会打印生效的 `p_apc` 和 `p_batched_tokens`，运行参数还会写入 `params.json`。
 
 ---
 

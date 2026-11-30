@@ -19,8 +19,8 @@ case $mode in
   perf) phases=(perf) ;;
   *) echo "Unknown mode '$mode' (expected: all | perf)" >&2; exit 2 ;;
 esac
-if [[ -n ${D2:-} && $mode == all ]]; then
-  echo "Multi-D (D2=$D2) only supports perf-only mode in case.sh; run: bash case.sh $groups_arg $trial perf" >&2
+if [[ (-n ${D2:-} || -n ${D3:-}) && $mode == all ]]; then
+  echo "Multi-D (D2=${D2:-}, D3=${D3:-}) only supports perf-only mode in case.sh; run: bash case.sh $groups_arg $trial perf" >&2
   exit 2
 fi
 [[ $trial =~ ^[A-Za-z0-9_-]+$ && $base =~ ^/[A-Za-z0-9_./-]+$ ]]
@@ -53,6 +53,7 @@ d_indices=()
 d_addrs=("$D:8200")
 roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
 if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_addrs+=("$D2:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
+if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); d_addrs+=("$D3:8200"); d_indices+=("$((${#roles[@]} - 1))"); fi
 d_cnt=${#d_addrs[@]}
 n_nodes=${#roles[@]}
 d_idx=${d_indices[0]}
