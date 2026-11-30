@@ -186,9 +186,13 @@ def parse_dlog_plan(text: str, env: dict):
             "device_gib": float(m.group(8)),
             "align_gib": float(m.group(9)),
         }
+    keep_dev = (plan["device_gib"] > plan["host_gib"]) if (plan and plan["host_gib"] > 0) else False
+    idx_alloc_dp = ((plan["device_gib"] - plan["host_gib"]) if keep_dev else plan["device_gib"]) if plan else None
     return {
         "avail_hbm_gib": min(avail_vals) if avail_vals else None,
         "plan": plan,
+        "keep_device_kv_cache": keep_dev,
+        "indexer_alloc_gib_per_dp": idx_alloc_dp,
         "ratio": MAIN_TO_IDX_RATIO,
     }
 
@@ -214,7 +218,7 @@ def try_fetch_dlog_header(run_p1_dir: str, env: dict, allow_ssh: bool = True, al
     if not d_host:
         return None
     remote_dlog = str((REPO / p1.parent / "d/logs/d.log").resolve())
-    pattern = "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]"
+    pattern = "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|keep_device_kv_cache|(^|[^A-Za-z0-9_])watermark|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]"
     remote_cmd = (
         f"f={shlex.quote(remote_dlog)}; "
         f"if test -r \"$f\"; then head -n 4000 \"$f\" | grep -E {shlex.quote(pattern)} || true; "
@@ -667,22 +671,36 @@ def render(args, dlog_cache: dict) -> str:
                 host_dp = float(plan["host_gib"])
                 host_tot = host_dp * d_dp * d_cnt_eff
                 dev_dp = float(plan["device_gib"])
+                keep_dev = bool(dlog_info["keep_device_kv_cache"])
+                idx_dp = float(dlog_info["indexer_alloc_gib_per_dp"])
                 limiter = plan.get("limiter", "?")
                 lines.append(
                     f"D 主KV  : DRAM {host_tot * kv_cur:.1f}/{host_tot:.1f} GiB "
                     f"(逻辑KV {100.0 * kv_cur:.1f}%, 均 {100.0 * d_kv_mean:.1f}%, 峰 {100.0 * d_kv_peak:.1f}% | "
                     f"单DP {host_dp * kv_cur:.1f}/{host_dp:.1f}G | 瓶颈: {limiter})"
                 )
-                if avail_hbm and avail_hbm > 0:
-                    idx_cur = dev_dp * kv_cur
-                    idx_pk = dev_dp * d_kv_peak
+                if keep_dev:
+                    dev_cur = dev_dp * kv_cur
+                    dev_pk = dev_dp * d_kv_peak
+                    idx_note = f" | 纯IdxK {idx_dp * kv_cur:.2f}/{idx_dp:.2f}G"
+                    if avail_hbm and avail_hbm > 0:
+                        lines.append(
+                            f"D HBM KV: {idx_tag}主KV+IdxK 单DP {dev_cur:.2f}/{dev_dp:.2f} GiB "
+                            f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * dev_cur / avail_hbm:.1f}%, "
+                            f"峰 {100.0 * dev_pk / avail_hbm:.1f}% | 满分配占 {100.0 * dev_dp / avail_hbm:.1f}%{idx_note})"
+                        )
+                    else:
+                        lines.append(f"D HBM KV: {idx_tag}主KV+IdxK 单DP {dev_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_pk:.2f}G{idx_note})")
+                elif avail_hbm and avail_hbm > 0:
+                    idx_cur = idx_dp * kv_cur
+                    idx_pk = idx_dp * d_kv_peak
                     lines.append(
-                        f"D IdxK  : {idx_tag}HBM 单DP {idx_cur:.2f}/{dev_dp:.2f} GiB "
+                        f"D IdxK  : {idx_tag}HBM 单DP {idx_cur:.2f}/{idx_dp:.2f} GiB "
                         f"(占可用HBM {avail_hbm:.2f}G 的 {100.0 * idx_cur / avail_hbm:.1f}%, "
-                        f"峰 {100.0 * idx_pk / avail_hbm:.1f}% | 满分配占 {100.0 * dev_dp / avail_hbm:.1f}%)"
+                        f"峰 {100.0 * idx_pk / avail_hbm:.1f}% | 满分配占 {100.0 * idx_dp / avail_hbm:.1f}%)"
                     )
                 else:
-                    lines.append(f"D IdxK  : {idx_tag}HBM 单DP {dev_dp * kv_cur:.2f}/{dev_dp:.2f} GiB (峰 {dev_dp * d_kv_peak:.2f}G)")
+                    lines.append(f"D IdxK  : {idx_tag}HBM 单DP {idx_dp * kv_cur:.2f}/{idx_dp:.2f} GiB (峰 {idx_dp * d_kv_peak:.2f}G)")
             else:
                 host_dp = float(sparse_cfg)
                 host_tot = host_dp * d_dp * d_cnt_eff

@@ -68,7 +68,7 @@ exec vllm serve /models/glm-q \
             "use_fused_overlap": true,
             "topk_buffer_size": 4096,
             "dram_size_per_dp_GB": '"$SPARSE"',
-            "keep_device_kv_cache": true
+            "keep_device_kv_cache": false
         }
     }' \
     --kv-transfer-config '{
