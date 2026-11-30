@@ -68,7 +68,7 @@ exec vllm serve /models/glm-q \
     --max-num-seqs 16 \
     --max-num-batched-tokens "$P_MAX_NUM_BATCHED_TOKENS" \
     --block-size 128 \
-    --gpu-memory-utilization 0.90 \
+    --gpu-memory-utilization 0.85 \
     --enable-chunked-prefill \
     "$apc_flag" \
     --enable-logging-iteration-details \

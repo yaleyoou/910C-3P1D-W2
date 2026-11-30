@@ -10,6 +10,6 @@ exec mooncake_master \
     --metrics_port 50089 \
     --enable_offload=false \
     --eviction_high_watermark_ratio 0.9 \
-    --eviction_ratio 0.1 \
+    --eviction_ratio 0.05 \
     --default_kv_lease_ttl 60000 \
     --client_ttl 120

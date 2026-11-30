@@ -111,7 +111,7 @@ def parse_model_config(config_path: Path | None) -> dict:
     return info
 
 
-def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float = 0.2) -> dict:
+def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float = 0.1) -> dict:
     # 1. Topology & configured params
     dp_size = 1
     tp_size = 16
@@ -130,9 +130,9 @@ def analyze_text(text: str, model: dict, block_size: int = 128, watermark: float
     m_bs = re.search(r"--block-size\s+(\d+)|block_size[=:]\s*(\d+)", text)
     if m_bs:
         block_size = int(m_bs.group(1) or m_bs.group(2))
-    m_wm = re.search(r"--watermark\s+([0-9.]+)", text)
+    m_wm = re.search(r"--watermark\s+([0-9.]+)|['\"]?watermark['\"]?\s*[:=]\s*([0-9.]+)", text)
     if m_wm:
-        watermark = float(m_wm.group(1))
+        watermark = float(m_wm.group(1) or m_wm.group(2))
 
     m_cfg_dram = re.search(r"['\"]?dram_size_per_dp_GB['\"]?\s*[:=]\s*(\d+)", text)
     cfg_dram_gb = int(m_cfg_dram.group(1)) if m_cfg_dram else None

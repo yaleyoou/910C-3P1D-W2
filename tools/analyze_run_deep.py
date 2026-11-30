@@ -1151,7 +1151,7 @@ def render_markdown(d: dict) -> str:
     lines += [
         "### 2.2 TTFT 排队耗时归因（Little's Law：`E[W] = L / λ`）",
         f"- 实测 **TTFT 均值 = `{fmt(att['observed_ttft_mean_s'], '.2f', ' s')}`**（请求吞吐 `λ = {t['req_s']:.3f} req/s`）：",
-        f"  - **D 端总排队估算耗时**：`{fmt(att['est_d_total_wait_s'], '.2f', ' s')}`，其中 **D 容量等待（80% watermark 限流）≈ `{fmt(att['est_d_capacity_wait_s'], '.2f', ' s')}`**（占 TTFT 的 **`{fmt(att['d_cap_wait_share_of_ttft_pct'], '.1f', '%')}`**），非容量等待 ≈ `{fmt(att['est_d_noncap_wait_s'], '.2f', ' s')}`；",
+        f"  - **D 端总排队估算耗时**：`{fmt(att['est_d_total_wait_s'], '.2f', ' s')}`，其中 **D 容量等待（watermark 限流）≈ `{fmt(att['est_d_capacity_wait_s'], '.2f', ' s')}`**（占 TTFT 的 **`{fmt(att['d_cap_wait_share_of_ttft_pct'], '.1f', '%')}`**），非容量等待 ≈ `{fmt(att['est_d_noncap_wait_s'], '.2f', ' s')}`；",
         f"  - **P 端排队估算耗时**：`{fmt(att['est_p_wait_s'], '.2f', ' s')}`；**P 端 Prefill 执行估算耗时**：`{fmt(att['est_p_exec_s'], '.2f', ' s')}`。",
         "",
         "### 2.3 分 P 节点排队、运行态与 Store 负载",
