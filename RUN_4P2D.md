@@ -14,8 +14,9 @@
 |---|---|
 | P 本地 HBM 前缀缓存 | 开启（`P_PREFIX_CACHE=1`） |
 | P 的 chunked prefill token 预算 | 每 DP 每步 8192 |
-| Mooncake Store | 每台 P 384 GiB，四台合计 1536 GiB |
-| D 的 HiSparse 主 KV 池 | 每 DP 192 GiB，每台 768 GiB，两台合计 1536 GiB |
+| P / D 的 HBM 利用率上限 | `--gpu-memory-utilization 0.85`（对应 `MEM_FRACTION_STATIC=0.85`） |
+| Mooncake Store | 每台 P 384 GiB，四台合计 1536 GiB；淘汰水位 `0.9`，单次淘汰比例 `0.05` |
+| D 的 HiSparse 主 KV 池 | 每 DP 192 GiB，每台 768 GiB，两台合计 1536 GiB；`keep_device_kv_cache=true`，`--watermark 0.1` |
 | D 的 Mooncake Store | 0 GiB |
 
 两池配置配额合计 3072 GiB（3 TiB）。实际主 KV 池容量由 D 启动时的 memory plan 给出。

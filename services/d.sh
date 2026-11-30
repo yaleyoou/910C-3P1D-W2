@@ -50,10 +50,10 @@ exec vllm serve /models/glm-q \
     --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
     --max-model-len 256000 \
     --max-num-seqs "$D_MAX_NUM_SEQS" \
-    --watermark 0.2 \
+    --watermark 0.1 \
     --max-num-batched-tokens 2048 \
     --block-size 128 \
-    --gpu-memory-utilization 0.90 \
+    --gpu-memory-utilization 0.85 \
     --enable-chunked-prefill \
     --enable-prefix-caching \
     --enable-logging-iteration-details \
@@ -68,7 +68,7 @@ exec vllm serve /models/glm-q \
             "use_fused_overlap": true,
             "topk_buffer_size": 4096,
             "dram_size_per_dp_GB": '"$SPARSE"',
-            "keep_device_kv_cache": false
+            "keep_device_kv_cache": true
         }
     }' \
     --kv-transfer-config '{

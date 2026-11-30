@@ -723,7 +723,7 @@ def render_single_markdown(r: dict) -> str:
         f"- **数据来源**：`{kv['source']}`" + (f" | **Indexer K 精度**：`{kv['indexer_kv_dtype']}`" if kv.get("indexer_kv_dtype") else "") + f" | **容量瓶颈判定**：**`{kv['limiter']}`**",
         "| 存储层级 | 分配容量（单DP / 整机） | 运行期均值（单DP / 整机） | 运行期峰值（单DP / 整机） | 备注 |",
         "|---|---:|---:|---:|---|",
-        f"| **D 逻辑 KV 使用率** | 100% | **{fmt(kv['d_kv_usage_mean_pct'], '.1f', '%')}** | **{fmt(kv['d_kv_usage_max_pct'], '.1f', '%')}** (P95 {fmt(kv['d_kv_usage_p95_pct'], '.1f', '%')}) | watermark 线 80% |",
+        f"| **D 逻辑 KV 使用率** | 100% | **{fmt(kv['d_kv_usage_mean_pct'], '.1f', '%')}** | **{fmt(kv['d_kv_usage_max_pct'], '.1f', '%')}** (P95 {fmt(kv['d_kv_usage_p95_pct'], '.1f', '%')}) | watermark 线 90% |",
         f"| **主 KV（Host DRAM）** | `{kv['dram_alloc_per_dp_gib']:.2f}` / **`{kv['dram_alloc_total_gib']:.2f} GiB`** | **`{kv['dram_used_mean_per_dp_gib']:.2f}` / `{kv['dram_used_mean_total_gib']:.2f} GiB`** | **`{kv['dram_used_peak_per_dp_gib']:.2f}` / `{kv['dram_used_peak_total_gib']:.2f} GiB`** | 78 层 BF16 MLA (`89,856 B/tok`) |",
         f"| **Indexer K（NPU HBM）** | `{kv['indexer_alloc_per_dp_gib']:.2f}` / `{kv['indexer_alloc_total_logical_gib']:.2f} GiB` | **`{kv['indexer_used_mean_per_dp_gib']:.2f}` / `{kv['indexer_used_mean_total_logical_gib']:.2f} GiB`** | **`{kv['indexer_used_peak_per_dp_gib']:.2f}` / `{kv['indexer_used_peak_total_logical_gib']:.2f} GiB`** | 单 die 可用 HBM `{fmt(kv['hbm_avail_per_die_gib'], '.2f', ' GiB')}`，分配利用率 `{fmt(kv['indexer_hbm_alloc_util_pct'], '.1f', '%')}`，跑满 HBM 需 `{fmt(kv['dram_needed_to_fill_hbm_per_dp_gib'], '.0f', ' GiB/DP')}` DRAM |",
         "",
