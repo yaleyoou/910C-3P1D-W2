@@ -447,10 +447,13 @@ def extract_run(
     # Use exact memory plan from d.log when available; otherwise compute analytically from params.json + GLM-5.2 constants!
     main_b_per_block = 78 * (512 + 64) * 2 * 128  # 11,501,568 B
     idx_b_per_block = 21 * 256 * 128              # 688,128 B
+    keep_dev_kv = d_kv_analysis["keep_device_kv_cache"] if d_kv_analysis else None
+    wm = d_kv_analysis["watermark"] if d_kv_analysis else None
     if d_kv_analysis and d_kv_analysis["plan"]:
         pl = d_kv_analysis["plan"]
         per_dp_dram_alloc_gib = pl["host_gib"]
-        per_dp_idx_alloc_gib = pl["device_gib"]
+        per_dp_device_alloc_gib = pl["device_gib"]
+        per_dp_idx_alloc_gib = d_kv_analysis["indexer_alloc_gib_per_dp"]
         avail_hbm_gib = d_kv_analysis["avail_hbm_gib"]
         limiter = pl["limiter"]
         full_main_cfg_dp = d_kv_analysis["full_main_cfg_gib_per_dp"]
@@ -460,10 +463,11 @@ def extract_run(
         # Analytical fallback from params.json (exact 16.7143:1 ratio verified on GLM-5.2)
         per_dp_dram_alloc_gib = g["sparse"] * 0.9974
         per_dp_idx_alloc_gib = per_dp_dram_alloc_gib / (main_b_per_block / idx_b_per_block)
+        per_dp_device_alloc_gib = (per_dp_dram_alloc_gib + per_dp_idx_alloc_gib) if keep_dev_kv else per_dp_idx_alloc_gib
         avail_hbm_gib = d_kv_analysis["avail_hbm_gib"] if d_kv_analysis else None
         limiter = "未读取 d.log（按理论比例折算）"
         full_main_cfg_dp = d_kv_analysis["full_main_cfg_gib_per_dp"] if d_kv_analysis else None
-        hbm_util_alloc_pct = (100.0 * per_dp_idx_alloc_gib / avail_hbm_gib) if avail_hbm_gib else None
+        hbm_util_alloc_pct = (100.0 * per_dp_device_alloc_gib / avail_hbm_gib) if avail_hbm_gib else None
         kv_source = "按 params.json 与 GLM-5.2 实测比值 16.71:1 折算"
 
     kv_mean_frac = (d_kv_pct["mean"] / 100.0) if d_kv_pct["mean"] is not None else 0.0
@@ -472,6 +476,8 @@ def extract_run(
     dram_peak_per_dp = per_dp_dram_alloc_gib * kv_peak_frac
     idx_mean_per_dp = per_dp_idx_alloc_gib * kv_mean_frac
     idx_peak_per_dp = per_dp_idx_alloc_gib * kv_peak_frac
+    dev_mean_per_dp = per_dp_device_alloc_gib * kv_mean_frac
+    dev_peak_per_dp = per_dp_device_alloc_gib * kv_peak_frac
 
     # Best available D running batch (prefer telemetry metrics.jsonl, fallback to d.log iterations)
     if d_run_tot and d_run_tot["mean"] is not None:
@@ -586,6 +592,8 @@ def extract_run(
         "d_kv_and_indexer": {
             "source": kv_source,
             "indexer_kv_dtype": g.get("indexer_kv_dtype") or (d_kv_analysis.get("indexer_kv_dtype") if d_kv_analysis else None),
+            "keep_device_kv_cache": keep_dev_kv,
+            "watermark": wm,
             "limiter": limiter,
             "d_kv_usage_mean_pct": d_kv_pct["mean"],
             "d_kv_usage_p95_pct": d_kv_pct["p95"],
@@ -597,6 +605,9 @@ def extract_run(
             "dram_used_mean_total_gib": dram_mean_per_dp * d_dp * d_count,
             "dram_used_peak_total_gib": dram_peak_per_dp * d_dp * d_count,
             "hbm_avail_per_die_gib": avail_hbm_gib,
+            "device_alloc_per_dp_gib": per_dp_device_alloc_gib,
+            "device_used_mean_per_dp_gib": dev_mean_per_dp,
+            "device_used_peak_per_dp_gib": dev_peak_per_dp,
             "indexer_alloc_per_dp_gib": per_dp_idx_alloc_gib,
             "indexer_alloc_total_logical_gib": per_dp_idx_alloc_gib * d_dp * d_count,
             "indexer_hbm_alloc_util_pct": hbm_util_alloc_pct,
@@ -694,6 +705,31 @@ def render_single_markdown(r: dict) -> str:
         ", ".join(f"{k}={v:.0f}" for k, v in (st.get("eviction_metrics_delta") or {}).items() if v > 0)
         or f"allocated锯齿回落 {st.get('allocated_sawtooth_drops', 0)} 次"
     )
+    wm = kv["watermark"]
+    wm_note = f"watermark 线 {100.0 * (1.0 - wm):.0f}% (`watermark={wm:g}`)" if wm is not None else "watermark 未在 d.log 中记录"
+    d_dp_total = r["d_dp"] * d_cnt
+    keep_dev_kv = bool(kv["keep_device_kv_cache"])
+    hbm_rows = []
+    if keep_dev_kv:
+        hbm_rows.append(
+            f"| **HBM KV 总计（主 KV + Indexer K）** | `{kv['device_alloc_per_dp_gib']:.2f}` / `{kv['device_alloc_per_dp_gib'] * d_dp_total:.2f} GiB` | "
+            f"**`{kv['device_used_mean_per_dp_gib']:.2f}` / `{kv['device_used_mean_per_dp_gib'] * d_dp_total:.2f} GiB`** | "
+            f"**`{kv['device_used_peak_per_dp_gib']:.2f}` / `{kv['device_used_peak_per_dp_gib'] * d_dp_total:.2f} GiB`** | "
+            f"`keep_device_kv_cache=true`；单 die 可用 HBM `{fmt(kv['hbm_avail_per_die_gib'], '.2f', ' GiB')}`，分配利用率 `{fmt(kv['indexer_hbm_alloc_util_pct'], '.1f', '%')}` |"
+        )
+        hbm_rows.append(
+            f"| **纯 Indexer K（NPU HBM）** | `{kv['indexer_alloc_per_dp_gib']:.2f}` / `{kv['indexer_alloc_total_logical_gib']:.2f} GiB` | "
+            f"**`{kv['indexer_used_mean_per_dp_gib']:.2f}` / `{kv['indexer_used_mean_total_logical_gib']:.2f} GiB`** | "
+            f"**`{kv['indexer_used_peak_per_dp_gib']:.2f}` / `{kv['indexer_used_peak_total_logical_gib']:.2f} GiB`** | "
+            f"不含 HBM 保留主 KV；当前模式下满载主 KV 仅 `{fmt(kv['dram_needed_to_fill_hbm_per_dp_gib'], '.0f', ' GiB/DP')}` |"
+        )
+    else:
+        hbm_rows.append(
+            f"| **Indexer K（NPU HBM）** | `{kv['indexer_alloc_per_dp_gib']:.2f}` / `{kv['indexer_alloc_total_logical_gib']:.2f} GiB` | "
+            f"**`{kv['indexer_used_mean_per_dp_gib']:.2f}` / `{kv['indexer_used_mean_total_logical_gib']:.2f} GiB`** | "
+            f"**`{kv['indexer_used_peak_per_dp_gib']:.2f}` / `{kv['indexer_used_peak_total_logical_gib']:.2f} GiB`** | "
+            f"单 die 可用 HBM `{fmt(kv['hbm_avail_per_die_gib'], '.2f', ' GiB')}`，分配利用率 `{fmt(kv['indexer_hbm_alloc_util_pct'], '.1f', '%')}`，跑满 HBM 需 `{fmt(kv['dram_needed_to_fill_hbm_per_dp_gib'], '.0f', ' GiB/DP')}` DRAM |"
+        )
     out += [
         "",
         "## 1. 吞吐（Throughput）与延迟分位（TTFT / TPOT / ITL / E2E）",
@@ -714,7 +750,7 @@ def render_single_markdown(r: dict) -> str:
         f"| **P Running Batch（合计）** | **{fmt(b['p_running_bs_mean'], '.2f')}** | - | **{fmt(b['p_running_bs_max'], '.0f')}** | `{b['p_running_bs_source']}` |",
         f"| **D Running Batch（整机合计 / 单DP均）** | **{fmt(b['d_running_bs_mean'], '.2f')}** ({fmt(b['d_running_bs_per_dp_mean'], '.2f')}/DP) | {fmt(b['d_running_bs_p95'], '.1f')} | **{fmt(b['d_running_bs_max'], '.0f')}** | `{b['d_running_bs_source']}` |",
         f"| **P 平均排队数（合计）** | **{fmt(b['p_waiting_mean'], '.2f')}** | - | {fmt(b['p_waiting_max'], '.0f')} | 全部活跃 P 节点之和 |",
-        f"| **D 总排队数 / 容量等待数** | {fmt(b['d_waiting_mean'], '.2f')} / **{fmt(b['d_capacity_wait_mean'], '.2f')}** | - | {fmt(b['d_waiting_max'], '.0f')} / {fmt(b['d_capacity_wait_max'], '.0f')} | `reason=capacity` 为 KV 水位限流等待 |",
+        f"| **D 总排队数 / 容量等待数** | {fmt(b['d_waiting_mean'], '.2f')} / **{fmt(b['d_capacity_wait_mean'], '.2f')}** | - | {fmt(b['d_waiting_max'], '.0f')} / {fmt(b['d_capacity_wait_max'], '.0f')} | `reason=capacity` 为 vLLM 普通调度等待队列（含 KV 水位/块不足与并发槽满等待） |",
         f"| **P 合计前缀命中率（总 = 本地 + Store）** | **{pc['total_hit_pct']:.2f}%** | - | - | 本地 HBM `{pc['local_hit_pct']:.2f}%` + Mooncake Store `{pc['ext_hit_pct']:.2f}%` |",
         f"| **P Store 对象占用（合计）** | **{fmt(st['p_store_mean_gib'], '.1f', ' GiB')}** ({st['p_store_util_mean_pct']:.1f}%) | - | {fmt(st['p_store_max_gib'], '.1f', ' GiB')} | 总注册 `{q['p_store_total_gib']} GiB` |",
         f"| **D Store 对象占用 / Mooncake 淘汰** | {fmt(st['d_store_mean_gib'], '.1f', ' GiB')} | - | {fmt(st['d_store_max_gib'], '.1f', ' GiB')} | 配额 `{q['d_store_gib']} GiB`；淘汰：`{ev_str}` |",
@@ -723,9 +759,9 @@ def render_single_markdown(r: dict) -> str:
         f"- **数据来源**：`{kv['source']}`" + (f" | **Indexer K 精度**：`{kv['indexer_kv_dtype']}`" if kv.get("indexer_kv_dtype") else "") + f" | **容量瓶颈判定**：**`{kv['limiter']}`**",
         "| 存储层级 | 分配容量（单DP / 整机） | 运行期均值（单DP / 整机） | 运行期峰值（单DP / 整机） | 备注 |",
         "|---|---:|---:|---:|---|",
-        f"| **D 逻辑 KV 使用率** | 100% | **{fmt(kv['d_kv_usage_mean_pct'], '.1f', '%')}** | **{fmt(kv['d_kv_usage_max_pct'], '.1f', '%')}** (P95 {fmt(kv['d_kv_usage_p95_pct'], '.1f', '%')}) | watermark 线 90% |",
+        f"| **D 逻辑 KV 使用率** | 100% | **{fmt(kv['d_kv_usage_mean_pct'], '.1f', '%')}** | **{fmt(kv['d_kv_usage_max_pct'], '.1f', '%')}** (P95 {fmt(kv['d_kv_usage_p95_pct'], '.1f', '%')}) | {wm_note} |",
         f"| **主 KV（Host DRAM）** | `{kv['dram_alloc_per_dp_gib']:.2f}` / **`{kv['dram_alloc_total_gib']:.2f} GiB`** | **`{kv['dram_used_mean_per_dp_gib']:.2f}` / `{kv['dram_used_mean_total_gib']:.2f} GiB`** | **`{kv['dram_used_peak_per_dp_gib']:.2f}` / `{kv['dram_used_peak_total_gib']:.2f} GiB`** | 78 层 BF16 MLA (`89,856 B/tok`) |",
-        f"| **Indexer K（NPU HBM）** | `{kv['indexer_alloc_per_dp_gib']:.2f}` / `{kv['indexer_alloc_total_logical_gib']:.2f} GiB` | **`{kv['indexer_used_mean_per_dp_gib']:.2f}` / `{kv['indexer_used_mean_total_logical_gib']:.2f} GiB`** | **`{kv['indexer_used_peak_per_dp_gib']:.2f}` / `{kv['indexer_used_peak_total_logical_gib']:.2f} GiB`** | 单 die 可用 HBM `{fmt(kv['hbm_avail_per_die_gib'], '.2f', ' GiB')}`，分配利用率 `{fmt(kv['indexer_hbm_alloc_util_pct'], '.1f', '%')}`，跑满 HBM 需 `{fmt(kv['dram_needed_to_fill_hbm_per_dp_gib'], '.0f', ' GiB/DP')}` DRAM |",
+        *hbm_rows,
         "",
         "## 4. 分 P 节点详细对比",
         "| 节点 | 查询 tokens | 总命中率 | 本地 HBM 命中 | Store 命中 | Running BS（均/峰） | 排队（均/峰） | HBM KV% 均值 | Store 占用（均/峰 GiB） |",

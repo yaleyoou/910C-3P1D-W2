@@ -202,7 +202,7 @@ for group in "${groups[@]}"; do
     drole=${roles[$di]}
     dsum=$([[ $drole == d ]] && echo "d-kv-summary.log" || echo "${drole}-kv-summary.log")
     on_root "$di" "${dkr[@]}" exec "$name" bash -c \
-      'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
+      'grep -E "Available KV cache memory|Sparse KV offload|SFAPDRD2H D-side|SFAPDRD2H D DP topology|dram_size_per_dp_GB|keep_device_kv_cache|(^|[^A-Za-z0-9_])watermark|data_parallel_size|tensor_parallel_size|indexer_kv_dtype[=:]|NPU KV cache usage" /run-data/logs/d.log 2>/dev/null || true' \
       | write_root "$pout/$dsum" || true
   done
 

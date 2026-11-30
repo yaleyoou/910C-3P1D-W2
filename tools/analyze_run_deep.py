@@ -622,42 +622,51 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
                 break
         if txt:
             an = idx_mod.analyze_text(txt, model_cfg)
-            pl = an.get("plan")
+            pl = an["plan"]
+            keep_dev = an["keep_device_kv_cache"]
             if pl:
                 per_dp_dram = float(pl["host_gib"])
-                per_dp_idx = float(pl["device_gib"])
+                per_dp_dev = float(pl["device_gib"])
+                per_dp_idx = float(an["indexer_alloc_gib_per_dp"])
                 limiter = pl["limiter"]
                 hbm_util_alloc = 100.0 * pl["final"] / pl["npu_limit"] if pl["npu_limit"] else None
             else:
                 per_dp_dram = g["sparse"] * 0.9974
                 per_dp_idx = per_dp_dram / (MAIN_BYTES_PER_TOK / IDX_BYTES_PER_TOK_BF16)
+                per_dp_dev = (per_dp_dram + per_dp_idx) if keep_dev else per_dp_idx
                 limiter = "unknown"
                 hbm_util_alloc = None
             d_logs[dr] = {
                 "source": src,
-                "indexer_kv_dtype": an.get("indexer_kv_dtype") or g.get("indexer_kv_dtype"),
-                "avail_hbm_gib": an.get("avail_hbm_gib"),
+                "indexer_kv_dtype": an["indexer_kv_dtype"] or g.get("indexer_kv_dtype"),
+                "keep_device_kv_cache": keep_dev,
+                "watermark": an["watermark"],
+                "avail_hbm_gib": an["avail_hbm_gib"],
                 "dram_alloc_per_dp_gib": per_dp_dram,
                 "dram_alloc_node_gib": per_dp_dram * d_dp,
+                "device_alloc_per_dp_gib": per_dp_dev,
                 "idx_alloc_per_dp_gib": per_dp_idx,
                 "limiter": limiter,
                 "hbm_util_alloc_pct": hbm_util_alloc,
-                "dram_needed_fill_hbm_per_dp_gib": an.get("full_main_cfg_gib_per_dp"),
+                "dram_needed_fill_hbm_per_dp_gib": an["full_main_cfg_gib_per_dp"],
             }
             dram_alloc_per_d_gib[dr] = per_dp_dram * d_dp
             idx_alloc_per_dp_gib[dr] = per_dp_idx
-            avail_hbm_per_d[dr] = an.get("avail_hbm_gib")
+            avail_hbm_per_d[dr] = an["avail_hbm_gib"]
         else:
             per_dp_dram = g["sparse"] * 0.9974
             per_dp_idx = per_dp_dram / (MAIN_BYTES_PER_TOK / IDX_BYTES_PER_TOK_BF16)
             d_logs[dr] = {
                 "source": "analytical_from_params",
                 "indexer_kv_dtype": g.get("indexer_kv_dtype"),
+                "keep_device_kv_cache": None,
+                "watermark": None,
                 "avail_hbm_gib": None,
                 "dram_alloc_per_dp_gib": per_dp_dram,
                 "dram_alloc_node_gib": per_dp_dram * d_dp,
+                "device_alloc_per_dp_gib": per_dp_idx,
                 "idx_alloc_per_dp_gib": per_dp_idx,
-                "limiter": "dram limited (analytical)",
+                "limiter": "unknown (no d.log)",
                 "hbm_util_alloc_pct": None,
                 "dram_needed_fill_hbm_per_dp_gib": None,
             }
@@ -1151,7 +1160,7 @@ def render_markdown(d: dict) -> str:
     lines += [
         "### 2.2 TTFT 排队耗时归因（Little's Law：`E[W] = L / λ`）",
         f"- 实测 **TTFT 均值 = `{fmt(att['observed_ttft_mean_s'], '.2f', ' s')}`**（请求吞吐 `λ = {t['req_s']:.3f} req/s`）：",
-        f"  - **D 端总排队估算耗时**：`{fmt(att['est_d_total_wait_s'], '.2f', ' s')}`，其中 **D 容量等待（watermark 限流）≈ `{fmt(att['est_d_capacity_wait_s'], '.2f', ' s')}`**（占 TTFT 的 **`{fmt(att['d_cap_wait_share_of_ttft_pct'], '.1f', '%')}`**），非容量等待 ≈ `{fmt(att['est_d_noncap_wait_s'], '.2f', ' s')}`；",
+        f"  - **D 端总排队估算耗时**：`{fmt(att['est_d_total_wait_s'], '.2f', ' s')}`，其中 **D 调度队列等待（`reason=capacity`，含 KV 水位/块不足与并发槽满）≈ `{fmt(att['est_d_capacity_wait_s'], '.2f', ' s')}`**（占 TTFT 的 **`{fmt(att['d_cap_wait_share_of_ttft_pct'], '.1f', '%')}`**），非容量等待 ≈ `{fmt(att['est_d_noncap_wait_s'], '.2f', ' s')}`；",
         f"  - **P 端排队估算耗时**：`{fmt(att['est_p_wait_s'], '.2f', ' s')}`；**P 端 Prefill 执行估算耗时**：`{fmt(att['est_p_exec_s'], '.2f', ' s')}`。",
         "",
         "### 2.3 分 P 节点排队、运行态与 Store 负载",
@@ -1284,10 +1293,17 @@ def render_markdown(d: dict) -> str:
         idx_m = kp["idx_alloc_per_dp_gib"] * kv_m
         idx_pk = kp["idx_alloc_per_dp_gib"] * kv_pk
         av = kp["avail_hbm_gib"]
-        idx_pct_s = f" ({100.0 * idx_m / av:.1f}% / {100.0 * idx_pk / av:.1f}%)" if av else ""
+        if kp["keep_device_kv_cache"]:
+            dev_m = kp["device_alloc_per_dp_gib"] * kv_m
+            dev_pk = kp["device_alloc_per_dp_gib"] * kv_pk
+            alloc_col = f"{kp['dram_alloc_per_dp_gib']:.1f} / {kp['idx_alloc_per_dp_gib']:.2f} GiB (HBM总 {kp['device_alloc_per_dp_gib']:.2f}G)"
+            idx_pct_s = f" | HBM总 {dev_m:.2f}/{dev_pk:.2f}G ({100.0 * dev_m / av:.1f}% / {100.0 * dev_pk / av:.1f}%)" if av else f" | HBM总 {dev_m:.2f}/{dev_pk:.2f}G"
+        else:
+            alloc_col = f"{kp['dram_alloc_per_dp_gib']:.1f} / {kp['idx_alloc_per_dp_gib']:.2f} GiB"
+            idx_pct_s = f" ({100.0 * idx_m / av:.1f}% / {100.0 * idx_pk / av:.1f}%)" if av else ""
         lines.append(
             f"| **{lbl}** | `{kp['indexer_kv_dtype'] or '-'}` | {fmt(av, '.2f', ' GiB')} | "
-            f"{kp['dram_alloc_per_dp_gib']:.1f} / {kp['idx_alloc_per_dp_gib']:.2f} GiB | "
+            f"{alloc_col} | "
             f"**{dram_m:.1f}** / **{dram_pk:.1f} GiB** | {idx_m:.2f} / {idx_pk:.2f} GiB{idx_pct_s} | "
             f"`{kp['limiter']}` | {fmt(kp['dram_needed_fill_hbm_per_dp_gib'], '.0f', ' GiB')} |"
         )

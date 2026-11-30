@@ -11,7 +11,7 @@
   - 控制机：`P1 = 61.28.30.27`（账号 `c60040001`）
   - 仓库目录：`/home/c60040001/yxy/910C-3P1D-W2`
   - 后台 `tmux` 会话名：`b4p2d`
-- **步骤 8 启动命令**：
+- **步骤 8 启动命令**（当前共享 `services/p.sh`、`services/d.sh`、`services/master.sh` 默认已更新为 `--gpu-memory-utilization 0.85`、`--watermark 0.1`、`--eviction_ratio 0.05`；历史 `B4P2D / r1` 初版跑次曾使用 `0.90` / `0.2` / `0.1`，重跑将按当前脚本参数生效）：
   ```bash
   tmux new -s b4p2d
   cd /home/c60040001/yxy/910C-3P1D-W2
@@ -66,7 +66,7 @@
 | 精度配置 | `--quantization ascend --dtype bfloat16 --kv-cache-dtype bfloat16` | 权重 W4A8，主 KV 为 BF16 |
 | Indexer K 精度 | `--attention-config '{"indexer_kv_dtype":"bf16"}'` | `INDEXER_KV_DTYPE=bf16` |
 | 上下文与调度 | `--max-model-len 256000 --max-num-seqs 16 --max-num-batched-tokens 4096 --block-size 128` | 开启 `--enable-chunked-prefill` 与 `--enforce-eager` |
-| HBM 上限 | `--gpu-memory-utilization 0.90` | 预留 10% HBM 给运行时与通信 |
+| HBM 上限 | `--gpu-memory-utilization 0.85` | 预留 15% HBM 给运行时与通信（历史 `r1` 初版曾用 `0.90`） |
 | P 本地 HBM APC | `P_PREFIX_CACHE`（`0`=`--no-enable-prefix-caching` / `1`=`--enable-prefix-caching`） | 以冒烟验证结论为准，运行后在 `params.json` 的 `p_prefix_cache` 字段可查 |
 | KV 传输连接器 | `MultiConnector` = `SfaRemoteD2HConnector (kv_producer, memfabric/sdma, kv_port=27000)` + `AscendStoreConnector (mooncake, kv_both)` | 负责把主 KV 推给 D，并读写全局 Mooncake Store |
 | 启动超时 | `VLLM_ENGINE_READY_TIMEOUT_S=1800` | 防止冷加载超时 |
@@ -77,7 +77,7 @@
 |---|---|---|
 | 并行拓扑 | `--data-parallel-size 4 --tensor-parallel-size 4 --enable-expert-parallel` | `DP4 × TP4 × EP16`，2 台 D 合计 **8 个 DP 引擎** |
 | 精度配置 | `--quantization ascend --dtype bfloat16 --kv-cache-dtype bfloat16`、`indexer_kv_dtype=bf16` | 主 KV `bfloat16`，Indexer K `bf16` |
-| 并发与水位 | `--max-num-seqs 16 --watermark 0.2 --max-num-batched-tokens 2048 --block-size 128` | 2 台 D × 4 DP × 16 = **128 物理 decode 槽**；逻辑 KV 达 80% 触发 `reason="capacity"` 等待 |
+| 并发与水位 | `--max-num-seqs 16 --watermark 0.1 --gpu-memory-utilization 0.85 --max-num-batched-tokens 2048 --block-size 128` | 2 台 D × 4 DP × 16 = **128 物理 decode 槽**；逻辑 KV 达 90% 触发水位准入限制（历史 `r1` 初版曾用 `0.90 / watermark 0.2`） |
 | ACLGraph 捕图 | `cudagraph_mode=FULL_DECODE_ONLY`, `cudagraph_capture_sizes=[1, 2, 4, 8, 16]` | 加速小/中 batch 解码 |
 | HiSparse 卸载 | `enabled=true, use_fused_overlap=true, topk_buffer_size=4096, dram_size_per_dp_GB=128, keep_device_kv_cache=false` | 主 KV 放 Host DRAM（单 DP 128 GiB），HBM 只存 Indexer K 和 4096 热缓冲 |
 | KV 连接器与缓存 | `SfaRemoteD2HConnector (kv_consumer, memfabric/sdma, kv_port=28000)` + `--enable-prefix-caching` | 从 P 拉取 KV；不回写 Mooncake Store |
