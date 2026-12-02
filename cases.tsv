@@ -21,3 +21,5 @@ B3P3D_6T	0	256	1024	8192	1	20	4
 B4P2D_1536G	0	64	256	8192	1	20	4
 # B4P2D_3072G：4P×512 GiB Store (2 TiB) + 2D×(4DP×128 GiB HiSparse=1 TiB)，共 3072 GiB (3 TiB)；P max-num-seqs=4，D max-num-seqs=20（cudagraph=[1,2,4,8,16,20]）。
 B4P2D_3072G	0	128	512	8192	1	20	4
+# B3P3D_3T：3P×512 GiB Store (1.5 TiB) + 3D×(4DP×128 GiB HiSparse=1.5 TiB)，共 3072 GiB (3 TiB)；P max-num-seqs=4，D max-num-seqs=17（12DP共204槽，cudagraph=[1,2,4,8,16,17]）。
+B3P3D_3T	0	128	512	8192	1	17	4
