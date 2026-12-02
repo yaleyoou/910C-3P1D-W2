@@ -47,7 +47,7 @@ while time.time() < deadline:
     time.sleep(3)
 sys.exit(f"Timed out waiting for Mooncake Store segments to register: {last_err}")
 PY
-python3 -c 'import os,json;ps=[k for k in ["P1","P2","P3","P4"] if os.environ.get(k)];ds=[k for k in ["D","D2","D3"] if os.environ.get(k)];open("/run-data/params.json","w").write(json.dumps({"case":os.environ["CASE"],"ps":int(os.environ["P_STORE"]),"p_count":len(ps),"d_count":len(ds),"ds":int(os.environ["D_STORE"]),"sparse":int(os.environ["SPARSE"]),"p_dp":int(os.environ["P_DP"]),"d_dp":int(os.environ["D_DP"]),"p_max_num_seqs":int(os.environ["P_MAX_NUM_SEQS"]),"d_max_num_seqs":int(os.environ["D_MAX_NUM_SEQS"]),"indexer_kv_dtype":os.environ["INDEXER_KV_DTYPE"],"p_prefix_cache":int(os.environ["P_PREFIX_CACHE"]),"p_max_num_batched_tokens":int(os.environ["P_MAX_NUM_BATCHED_TOKENS"]),"hosts":[os.environ[k] for k in ps+ds]}))'
+python3 -c 'import os,json;ps=[k for k in ["P1","P2","P3","P4"] if os.environ.get(k)];ds=[k for k in ["D","D2","D3"] if os.environ.get(k)];open("/run-data/params.json","w").write(json.dumps({"case":os.environ["CASE"],"ps":int(os.environ["P_STORE"]),"p_count":len(ps),"d_count":len(ds),"ds":int(os.environ["D_STORE"]),"sparse":int(os.environ["SPARSE"]),"p_dp":int(os.environ["P_DP"]),"d_dp":int(os.environ["D_DP"]),"p_max_num_seqs":int(os.environ["P_MAX_NUM_SEQS"]),"d_max_num_seqs":int(os.environ["D_MAX_NUM_SEQS"]),"d_watermark":float(os.environ["D_WATERMARK"]),"indexer_kv_dtype":os.environ["INDEXER_KV_DTYPE"],"p_prefix_cache":int(os.environ["P_PREFIX_CACHE"]),"p_max_num_batched_tokens":int(os.environ["P_MAX_NUM_BATCHED_TOKENS"]),"hosts":[os.environ[k] for k in ps+ds]}))'
 if [[ $PHASE == cal ]]; then
   pids=()
   trap 'for x in "${pids[@]}"; do kill "$x" 2>/dev/null || true; done' EXIT
