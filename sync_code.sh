@@ -19,7 +19,7 @@ if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); fi
 if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); fi
 
 items=()
-for f in cluster.env cases.tsv agentx.sh agentx_thinking.sh bench.sh case.sh check_assets.sh fetch_assets.sh finish.sh logs.sh node.sh setup_nodes.sh stop.sh sync_code.sh watch.sh services tools dhook; do
+for f in cluster.env cases.tsv agentx.sh agentx_thinking.sh bench.sh case.sh check_assets.sh fetch_assets.sh finish.sh logs.sh node.sh serve.sh setup_nodes.sh stop.sh sync_code.sh watch.sh services tools dhook; do
   [[ -e $f ]] && items+=("$f")
 done
 
