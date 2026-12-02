@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hourly + non-drain overall (window) benchmark reporter for 910C PD-offload runs.
+"""Hourly + non-drain overall (window) benchmark reporter & live monitor for 910C PD-offload runs.
 
 Computes per-hour independent slices (0-1h, 1-2h, ...) and the strict non-drain
-overall window [t0, t0 + duration] from a run's raw logs:
+overall window [t0, t0 + duration] (or [t0, t0 + max_hours*3600] if stopped early):
   - Throughput & requests: output_tok_s, input_tok_s, qps, completed
   - Latency percentiles: TTFT (s), TPOT (ms), E2E (s) [mean, p50, p90, p95, p99]
   - P/D queueing & batch: P waiting, D total/capacity/non-capacity waiting, P/D running batch & slot util
@@ -12,9 +12,11 @@ overall window [t0, t0 + duration] from a run's raw logs:
     avg hit/decode pages, same-tag vs diff-tag continuation routing
 
 Usage:
-  python3 tools/report_hourly.py runs/B4P2D_6T/agentx_r4h_20261201_004717_d14400_c160
-  python3 tools/report_hourly.py runs/B4P2D_6T/agentx_r4h_... runs/B3P3D_6T/agentx_g2_...
-  python3 tools/report_hourly.py --bucket-min 60 --out-dir ./reports <run_dir>
+  # Live real-time hourly monitor (auto-tracks latest run, freezes hourly-1h/2h/3h snapshots):
+  python3 tools/report_hourly.py --watch 30 --fetch-dlog
+
+  # One-shot report on a completed run or a run stopped early at 2 hours:
+  python3 tools/report_hourly.py runs/B4P2D_3T/agentx_... --max-hours 2 --fetch-dlog
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ import os
 from pathlib import Path
 import statistics
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze_indexer_kv as idx_mod
@@ -50,6 +53,14 @@ def read_jsonl(path: Path) -> list[dict]:
             if s:
                 rows.append(json.loads(s))
     return rows
+
+
+def atomic_write(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
 
 
 def resolve_perf_dir(arg: Path | None) -> Path:
@@ -111,7 +122,7 @@ def sample_at_or_before(samples: list[dict], ts: float) -> dict:
     return chosen
 
 
-def load_d_plans(pdir: Path, ds_roles: list[str], g: dict, fetch_dlog: bool) -> dict[str, dict]:
+def load_d_plans(pdir: Path, ds_roles: list[str], g: dict, fetch_dlog: bool, cache_fetched: bool = True) -> dict[str, dict]:
     repo = Path(__file__).resolve().parent.parent
     env = idx_mod.load_cluster_env(repo)
     cfg_path = None
@@ -127,10 +138,11 @@ def load_d_plans(pdir: Path, ds_roles: list[str], g: dict, fetch_dlog: bool) -> 
     run_filter = f"{parts[-4]}/{parts[-3]}/{parts[-2]}" if len(parts) >= 4 else None
 
     for dr in ds_roles:
+        cache_name = "d-kv-summary.log" if dr == "D" else f"{dr.lower()}-kv-summary.log"
         cands = (
             [pdir / "d-kv-summary.log", pdir / "d-kv-plan.log", pdir.parent / "d/logs/d.log"]
             if dr == "D"
-            else [pdir / f"{dr.lower()}-kv-summary.log", pdir.parent / f"{dr.lower()}/logs/d.log"]
+            else [pdir / cache_name, pdir.parent / f"{dr.lower()}/logs/d.log"]
         )
         txt = None
         src = None
@@ -141,6 +153,8 @@ def load_d_plans(pdir: Path, ds_roles: list[str], g: dict, fetch_dlog: bool) -> 
                 break
         if txt is None and fetch_dlog:
             src, txt = idx_mod.read_remote_latest_dlog(repo, env, run_filter=run_filter, d_role=dr.lower())
+            if cache_fetched and txt.strip():
+                atomic_write(pdir / cache_name, txt)
 
         if txt is not None:
             an = idx_mod.analyze_text(txt, model_cfg)
@@ -185,16 +199,24 @@ def load_d_plans(pdir: Path, ds_roles: list[str], g: dict, fetch_dlog: bool) -> 
     return plans
 
 
-def format_bucket_label(idx: int, b_lo: float, b_hi: float, t0: float, bucket_min: float) -> str:
+def format_bucket_label(idx: int, b_lo: float, b_hi: float, t0: float, bucket_min: float, partial: bool = False) -> str:
     s0 = b_lo - t0
     s1 = b_hi - t0
+    suffix = " 进行中" if partial else ""
     if abs(bucket_min - 60.0) < 1e-6:
         h0 = s0 / 3600.0
         h1 = s1 / 3600.0
         h0_s = f"{int(round(h0))}" if abs(h0 - round(h0)) < 1e-3 else f"{h0:.1f}"
         h1_s = f"{int(round(h1))}" if abs(h1 - round(h1)) < 1e-3 else f"{h1:.1f}"
-        return f"第{idx + 1}h ({h0_s}-{h1_s}h)"
-    return f"{s0 / 60.0:.0f}-{s1 / 60.0:.0f}m"
+        return f"第{idx + 1}h ({h0_s}-{h1_s}h{suffix})"
+    return f"{s0 / 60.0:.0f}-{s1 / 60.0:.0f}m{suffix}"
+
+
+def fmt_hms(sec: float) -> str:
+    s = int(max(0, round(sec)))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def compute_slice(
@@ -374,7 +396,14 @@ def compute_slice(
     }
 
 
-def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlog: bool = False) -> dict:
+def analyze_run_hourly(
+    run_arg: Path | None,
+    bucket_min: float = 60.0,
+    fetch_dlog: bool = False,
+    max_hours: float | None = None,
+    full_hours_only: bool = False,
+    cache_fetched: bool = True,
+) -> dict:
     pdir = resolve_perf_dir(run_arg)
     g = read_json(pdir / "params.json")
     before = read_json(pdir / "before.json")
@@ -393,6 +422,8 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
     events = read_jsonl(ev_path)
     all_sends = [e for e in events if e["event"] == "send"]
     all_done = [e for e in events if e["event"] == "done"]
+    if not all_sends:
+        raise RuntimeError(f"No send events recorded yet in {ev_path}")
 
     parent_by_http: dict[str, str] = {}
     for e in all_sends:
@@ -419,6 +450,19 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
         hi_window = min(deadline, last_obs)
         stream_out_window = None
 
+    if max_hours is not None:
+        cap_hi = t0 + float(max_hours) * 3600.0
+        if cap_hi < hi_window:
+            hi_window = cap_hi
+            stream_out_window = None
+
+    bucket_s = max(60.0, float(bucket_min) * 60.0)
+    raw_span_s = max(1e-6, hi_window - t0)
+    n_full = int((raw_span_s + 1e-3) // bucket_s)
+    if full_hours_only and n_full >= 1:
+        hi_window = t0 + n_full * bucket_s
+        stream_out_window = None
+
     ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
     ds_roles = [d for d in ("D", "D2", "D3") if d in before]
     p_dp = int(g.get("p_dp", 1))
@@ -428,7 +472,7 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
     p_total_slots = len(ps) * p_dp * p_max_seqs
     d_total_slots = len(ds_roles) * d_dp * d_max_seqs
 
-    d_plans = load_d_plans(pdir, ds_roles, g, fetch_dlog=fetch_dlog)
+    d_plans = load_d_plans(pdir, ds_roles, g, fetch_dlog=fetch_dlog, cache_fetched=cache_fetched)
     p_dram_cap_gib = sum(float(before["master"].get(p + "_segment_total_capacity_bytes", 0.0)) for p in ps) or float(len(ps) * g["ps"])
     d_store_cap_by_role = {
         dr: float(before["master"].get(dr + "_segment_total_capacity_bytes", 0.0)) or float(g["ds"])
@@ -439,17 +483,19 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
     hits = read_jsonl(hit_path) if hit_path.is_file() else []
     tag_by_http = {r["http"]: r["tag"] for r in hits if r.get("http") is not None}
 
-    # Build sequential hourly buckets covering [t0, hi_window]
-    bucket_s = max(60.0, float(bucket_min) * 60.0)
     span_s = max(1e-6, hi_window - t0)
-    n_buckets = max(1, int(math.ceil(span_s / bucket_s)))
+    n_full = int((span_s + 1e-3) // bucket_s)
+    has_partial_tail = (span_s - n_full * bucket_s) >= 1.0
+    n_buckets = max(1, int(math.ceil((span_s - 1e-3) / bucket_s)))
+
     hourly_rows = []
     for bi in range(n_buckets):
         b_lo = t0 + bi * bucket_s
         b_hi = min(hi_window, t0 + (bi + 1) * bucket_s)
         if b_hi <= b_lo + 1e-3:
             continue
-        lbl = format_bucket_label(bi, b_lo, b_hi, t0, bucket_min)
+        is_partial = (not is_finished) and ((b_hi - b_lo) < bucket_s - 1.0)
+        lbl = format_bucket_label(bi, b_lo, b_hi, t0, bucket_min, partial=is_partial)
         row = compute_slice(
             label=lbl,
             t0=t0,
@@ -472,10 +518,36 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
         )
         hourly_rows.append(row)
 
+    full_hours_window = None
+    if n_full >= 1 and has_partial_tail:
+        full_hi = t0 + n_full * bucket_s
+        fh_s = f"{n_full}h" if abs(bucket_min - 60.0) < 1e-6 else f"{int(round(n_full * bucket_min))}m"
+        full_hours_window = compute_slice(
+            label=f"整点累计 (0-{fh_s})",
+            t0=t0,
+            b_lo=t0,
+            b_hi=full_hi,
+            inclusive_lo=True,
+            all_done=all_done,
+            all_sends=all_sends,
+            samples=samples,
+            ps=ps,
+            ds_roles=ds_roles,
+            p_total_slots=p_total_slots,
+            d_total_slots=d_total_slots,
+            p_dram_cap_gib=p_dram_cap_gib,
+            d_plans=d_plans,
+            d_store_cap_by_role=d_store_cap_by_role,
+            hits=hits,
+            tag_by_http=tag_by_http,
+            parent_by_http=parent_by_http,
+        )
+
     win_h = span_s / 3600.0
     win_h_s = f"{int(round(win_h))}h" if abs(win_h - round(win_h)) < 1e-2 else f"{win_h:.2f}h"
+    ov_prefix = "去排空整体" if (is_finished or max_hours is not None or full_hours_only) else "累计至今"
     overall = compute_slice(
-        label=f"去排空整体 (0-{win_h_s})",
+        label=f"{ov_prefix} (0-{win_h_s})",
         t0=t0,
         b_lo=t0,
         b_hi=hi_window,
@@ -509,11 +581,21 @@ def analyze_run_hourly(run_arg: Path | None, bucket_min: float = 60.0, fetch_dlo
         "concurrency": g.get("concurrency"),
         "configured_duration_s": g.get("duration_s"),
         "window_s": round(span_s, 2),
+        "completed_full_buckets": n_full,
         "bucket_min": bucket_min,
         "d_plans": d_plans,
         "hourly": hourly_rows,
+        "full_hours_window": full_hours_window,
         "overall_window": overall,
     }
+
+
+def summary_rows(rep: dict) -> list[dict]:
+    rows = list(rep["hourly"])
+    if rep.get("full_hours_window") is not None:
+        rows.append(rep["full_hours_window"])
+    rows.append(rep["overall_window"])
+    return rows
 
 
 def fnum(v, spec: str = ".2f", suffix: str = "") -> str:
@@ -522,8 +604,8 @@ def fnum(v, spec: str = ".2f", suffix: str = "") -> str:
     return f"{v:{spec}}{suffix}"
 
 
-def render_markdown(rep: dict) -> str:
-    rows = rep["hourly"] + [rep["overall_window"]]
+def render_markdown(rep: dict, extra_notice: str = "") -> str:
+    rows = summary_rows(rep)
     ov = rep["overall_window"]
     stream_note = (
         f"；整体流式输出吞吐 `{ov['stream_out_tok_s']:.2f} tok/s`"
@@ -535,11 +617,17 @@ def render_markdown(rep: dict) -> str:
         if rep["d_avail_hbm_gib_per_dp"] is not None
         else "D 未找到 `d-kv-summary.log`（D HBM% 显示为 `-`，可加 `--fetch-dlog`）"
     )
+    dur_cfg = float(rep.get("configured_duration_s") or 0.0)
+    el_str = f"{fmt_hms(rep['window_s'])}/{fmt_hms(dur_cfg)}" if dur_cfg > 0 else fmt_hms(rep["window_s"])
     lines = [
         f"# 分小时 & 去排空整体指标汇总：{rep['case']}（{rep['topology']}）",
         "",
-        f"- **运行目录**：`{rep['run_path']}`（状态 `{rep['status']}`，统计窗口 `{rep['window_s']:.1f}s`，并发 `c={rep['concurrency']}`）",
+        f"- **运行目录**：`{rep['run_path']}`（状态 `{rep['status']}`，已统计 `{el_str}` / `{rep['window_s']:.1f}s`，并发 `c={rep['concurrency']}`）",
         f"- **槽位与内存基线**：P 总槽位 `{rep['p_total_slots']}` / D 总槽位 `{rep['d_total_slots']}`；P 分配 DRAM `{rep['p_dram_cap_gib']:.0f} GiB` / D 分配 DRAM `{rep['d_dram_cap_gib']:.1f} GiB`；{d_hbm_ref}{stream_note}",
+    ]
+    if extra_notice:
+        lines.append(f"- **实时状态**：{extra_notice}")
+    lines += [
         "",
         "## 1. 吞吐与完成请求",
         "| 时段 | 完工请求 | 输出吞吐 (tok/s) | 输入吞吐 (tok/s) | QPS (req/s) |",
@@ -646,7 +734,7 @@ def render_csv(rep: dict) -> str:
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=CSV_FIELDS)
     w.writeheader()
-    for r in rep["hourly"] + [rep["overall_window"]]:
+    for r in summary_rows(rep):
         th = r["tag_hit"] or {}
         w.writerow({
             "case": rep["case"],
@@ -700,41 +788,119 @@ def render_csv(rep: dict) -> str:
     return buf.getvalue()
 
 
-def atomic_write(dst: Path, text: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, dst)
+def save_bundle(out_dir: Path, prefix: str, rep: dict) -> Path:
+    md = render_markdown(rep)
+    csv_txt = render_csv(rep)
+    js_txt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
+    atomic_write(out_dir / f"{prefix}.md", md)
+    atomic_write(out_dir / f"{prefix}.csv", csv_txt)
+    atomic_write(out_dir / f"{prefix}.json", js_txt)
+    return out_dir / f"{prefix}.md"
+
+
+def watch_loop(target: Path | None, args: argparse.Namespace) -> None:
+    interval = max(5.0, float(args.watch))
+    frozen_hours: dict[str, set[int]] = {}
+    saw_in_progress: set[str] = set()
+    last_rep: dict | None = None
+    try:
+        while True:
+            now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                rep = analyze_run_hourly(
+                    target,
+                    bucket_min=args.bucket_min,
+                    fetch_dlog=args.fetch_dlog,
+                    max_hours=args.max_hours,
+                    full_hours_only=args.full_hours_only,
+                    cache_fetched=(not args.no_save),
+                )
+            except (FileNotFoundError, RuntimeError) as wait_msg:
+                sys.stdout.write(f"\033[H\033[2J[{now_s}] 等待压测目录/首条请求就绪: {wait_msg}\n")
+                sys.stdout.flush()
+                time.sleep(interval)
+                continue
+
+            last_rep = rep
+            rpath = rep["run_path"]
+            if rep["status"] == "IN_PROGRESS":
+                saw_in_progress.add(rpath)
+            out_dir = args.out_dir if args.out_dir is not None else Path(rpath)
+            saved_snaps = frozen_hours.setdefault(rpath, set())
+
+            if not args.no_save:
+                # Freeze exact whole-hour snapshots (hourly-1h, hourly-2h, ...) as each full hour finishes
+                if abs(args.bucket_min - 60.0) < 1e-6:
+                    for h_idx in range(1, rep["completed_full_buckets"] + 1):
+                        if h_idx not in saved_snaps:
+                            snap_rep = analyze_run_hourly(
+                                Path(rpath),
+                                bucket_min=60.0,
+                                fetch_dlog=False,
+                                max_hours=float(h_idx),
+                                cache_fetched=False,
+                            )
+                            save_bundle(out_dir, f"hourly-{h_idx}h", snap_rep)
+                            saved_snaps.add(h_idx)
+                save_bundle(out_dir, "hourly-report", rep)
+
+            snaps_str = (
+                "已冻结整点快照: " + ", ".join(f"hourly-{k}h.md" for k in sorted(saved_snaps))
+                if saved_snaps
+                else "尚未满第 1 小时（满整点将自动冻结 hourly-1h/2h/...）"
+            )
+            idle_tag = " | 当前展示最近已结束跑次，等待新压测启动..." if (target is None and rep["status"] == "DONE" and rpath not in saw_in_progress) else ""
+            notice = f"刷新于 {now_s}（每 {interval:g}s，Ctrl+C 退出并保存）| {snaps_str}{idle_tag}"
+            sys.stdout.write("\033[H\033[2J" + render_markdown(rep, extra_notice=notice))
+            sys.stdout.flush()
+            if rep["status"] == "DONE" and (target is not None or rpath in saw_in_progress):
+                sys.stderr.write(f"\n压测已完成，最终报表已保存至: {out_dir / 'hourly-report.md'}\n")
+                return
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if last_rep is not None and not args.no_save:
+            out_dir = args.out_dir if args.out_dir is not None else Path(last_rep["run_path"])
+            p = save_bundle(out_dir, "hourly-report", last_rep)
+            sys.stderr.write(f"\n已退出实时监控，最新报表已保存: {p} (.csv, .json)\n")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Hourly + non-drain overall metrics reporter")
+    ap = argparse.ArgumentParser(description="Hourly + non-drain overall metrics reporter & live monitor")
     ap.add_argument("runs", nargs="*", type=Path, help="Run dir(s) (trial, perf, or perf/p1); defaults to latest")
     ap.add_argument("--bucket-min", type=float, default=60.0, help="Bucket width in minutes (default 60)")
+    ap.add_argument("--max-hours", type=float, default=None, help="Cap analysis window at first H hours (e.g. --max-hours 2)")
+    ap.add_argument("--full-hours-only", action="store_true", help="Drop trailing partial hour and compute overall over completed full hours only")
+    ap.add_argument("--watch", nargs="?", const=30.0, type=float, default=None, help="Live refresh every N seconds (default 30) and auto-save hourly-1h/2h/... snapshots")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: each run's perf/p1)")
-    ap.add_argument("--fetch-dlog", action="store_true", help="Fetch d.log via SSH if local d-kv-summary.log is missing")
+    ap.add_argument("--fetch-dlog", action="store_true", help="Fetch d.log via SSH once if local d-kv-summary.log is missing")
     ap.add_argument("--no-save", action="store_true", help="Print only, do not write hourly-report.{md,csv,json}")
     ap.add_argument("--json", action="store_true", help="Print JSON instead of Markdown")
     args = ap.parse_args()
 
+    if args.watch is not None:
+        target = args.runs[0] if args.runs else None
+        watch_loop(target, args)
+        return
+
     targets = args.runs if args.runs else [None]
     reports = []
     for t in targets:
-        rep = analyze_run_hourly(t, bucket_min=args.bucket_min, fetch_dlog=args.fetch_dlog)
+        rep = analyze_run_hourly(
+            t,
+            bucket_min=args.bucket_min,
+            fetch_dlog=args.fetch_dlog,
+            max_hours=args.max_hours,
+            full_hours_only=args.full_hours_only,
+            cache_fetched=(not args.no_save),
+        )
         reports.append(rep)
-        md = render_markdown(rep)
-        csv_txt = render_csv(rep)
-        js_txt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
         if not args.no_save:
             out_dir = args.out_dir if args.out_dir is not None else Path(rep["run_path"])
             prefix = f"hourly-report_{rep['case']}_{Path(rep['run_path']).parts[-3]}" if (args.out_dir is not None and len(targets) > 1) else "hourly-report"
-            atomic_write(out_dir / f"{prefix}.md", md)
-            atomic_write(out_dir / f"{prefix}.csv", csv_txt)
-            atomic_write(out_dir / f"{prefix}.json", js_txt)
-            sys.stderr.write(f"Saved: {out_dir / f'{prefix}.md'} (.csv, .json)\n")
+            saved_p = save_bundle(out_dir, prefix, rep)
+            sys.stderr.write(f"Saved: {saved_p} (.csv, .json)\n")
         if not args.json:
-            sys.stdout.write(md)
+            sys.stdout.write(render_markdown(rep))
             if len(targets) > 1:
                 sys.stdout.write("\n---\n\n")
     if args.json:

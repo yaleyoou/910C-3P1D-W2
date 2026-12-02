@@ -12,6 +12,7 @@ import time
 sys.path.insert(0, '/deploy/tools')
 from telemetry import sample, scrape
 
+os.umask(0o022)
 p = Path('/run-data')
 ip = os.environ['P1']
 trace_rel = os.environ.get('AGENTX_TRACES', '/deploy/data/traces.jsonl')
