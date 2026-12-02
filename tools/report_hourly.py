@@ -28,6 +28,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import sys
 import time
@@ -37,6 +38,39 @@ import analyze_indexer_kv as idx_mod
 
 
 MAIN_TO_IDX_BF16_RATIO = (78 * (512 + 64) * 2) / (21 * 128 * 2)
+TIME_TOKEN_RE = re.compile(r"^(\d+(?:\.\d+)?)([hms]?)$")
+
+
+def parse_time_sec(tok: str) -> float:
+    m = TIME_TOKEN_RE.match(tok.strip().lower())
+    if not m:
+        raise ValueError(f"Invalid time offset {tok!r}; expected e.g. 0, 1h, 1.5h, 90m, 5400s")
+    val = float(m.group(1))
+    unit = m.group(2) or "h"
+    if unit == "h":
+        return val * 3600.0
+    if unit == "m":
+        return val * 60.0
+    return val
+
+
+def parse_windows(spec: str) -> list[tuple[str, float, float]]:
+    out = []
+    for raw in spec.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if "-" not in item:
+            raise ValueError(f"Invalid window {item!r}; expected start-end like 0-1h,1-1.5h")
+        a_s, b_s = item.split("-", 1)
+        a_sec = parse_time_sec(a_s)
+        b_sec = parse_time_sec(b_s)
+        if b_sec <= a_sec:
+            raise ValueError(f"Window end must exceed start: {item!r}")
+        out.append((item, a_sec, b_sec))
+    if not out:
+        raise ValueError("Empty --windows specification")
+    return out
 
 
 def read_json(path: Path) -> dict:
@@ -402,6 +436,8 @@ def analyze_run_hourly(
     fetch_dlog: bool = False,
     max_hours: float | None = None,
     full_hours_only: bool = False,
+    windows: list[tuple[str, float, float]] | None = None,
+    include_drain: bool = False,
     cache_fetched: bool = True,
 ) -> dict:
     pdir = resolve_perf_dir(run_arg)
@@ -437,8 +473,10 @@ def analyze_run_hourly(
     if csum is not None:
         t0 = float(csum["first_send_unix"])
         deadline = float(csum.get("deadline_unix") or csum["last_done_unix"])
-        hi_window = min(deadline, float(csum["last_done_unix"]))
-        stream_out_window = (csum.get("in_window") or {}).get("stream_out_tok_s")
+        hi_window = float(csum["last_done_unix"]) if include_drain else min(deadline, float(csum["last_done_unix"]))
+        stream_out_window = (
+            (csum.get("total_including_drain") if include_drain else csum.get("in_window")) or {}
+        ).get("stream_out_tok_s")
     else:
         t0 = min(float(e["wall_time"]) for e in all_sends)
         dur_cfg = float(g.get("duration_s") or 0.0)
@@ -486,66 +524,103 @@ def analyze_run_hourly(
     span_s = max(1e-6, hi_window - t0)
     n_full = int((span_s + 1e-3) // bucket_s)
     has_partial_tail = (span_s - n_full * bucket_s) >= 1.0
-    n_buckets = max(1, int(math.ceil((span_s - 1e-3) / bucket_s)))
 
     hourly_rows = []
-    for bi in range(n_buckets):
-        b_lo = t0 + bi * bucket_s
-        b_hi = min(hi_window, t0 + (bi + 1) * bucket_s)
-        if b_hi <= b_lo + 1e-3:
-            continue
-        is_partial = (not is_finished) and ((b_hi - b_lo) < bucket_s - 1.0)
-        lbl = format_bucket_label(bi, b_lo, b_hi, t0, bucket_min, partial=is_partial)
-        row = compute_slice(
-            label=lbl,
-            t0=t0,
-            b_lo=b_lo,
-            b_hi=b_hi,
-            inclusive_lo=(bi == 0),
-            all_done=all_done,
-            all_sends=all_sends,
-            samples=samples,
-            ps=ps,
-            ds_roles=ds_roles,
-            p_total_slots=p_total_slots,
-            d_total_slots=d_total_slots,
-            p_dram_cap_gib=p_dram_cap_gib,
-            d_plans=d_plans,
-            d_store_cap_by_role=d_store_cap_by_role,
-            hits=hits,
-            tag_by_http=tag_by_http,
-            parent_by_http=parent_by_http,
-        )
-        hourly_rows.append(row)
-
     full_hours_window = None
-    if n_full >= 1 and has_partial_tail:
-        full_hi = t0 + n_full * bucket_s
-        fh_s = f"{n_full}h" if abs(bucket_min - 60.0) < 1e-6 else f"{int(round(n_full * bucket_min))}m"
-        full_hours_window = compute_slice(
-            label=f"整点累计 (0-{fh_s})",
-            t0=t0,
-            b_lo=t0,
-            b_hi=full_hi,
-            inclusive_lo=True,
-            all_done=all_done,
-            all_sends=all_sends,
-            samples=samples,
-            ps=ps,
-            ds_roles=ds_roles,
-            p_total_slots=p_total_slots,
-            d_total_slots=d_total_slots,
-            p_dram_cap_gib=p_dram_cap_gib,
-            d_plans=d_plans,
-            d_store_cap_by_role=d_store_cap_by_role,
-            hits=hits,
-            tag_by_http=tag_by_http,
-            parent_by_http=parent_by_http,
-        )
+    if windows is not None:
+        for w_lbl, a_sec, b_sec in windows:
+            b_lo = t0 + a_sec
+            if b_lo >= hi_window - 1e-3:
+                continue
+            b_hi = min(hi_window, t0 + b_sec)
+            is_partial = (not is_finished) and (t0 + b_sec > hi_window + 1.0)
+            lbl = f"{w_lbl} (进行中)" if is_partial else w_lbl
+            row = compute_slice(
+                label=lbl,
+                t0=t0,
+                b_lo=b_lo,
+                b_hi=b_hi,
+                inclusive_lo=(a_sec <= 1e-6),
+                all_done=all_done,
+                all_sends=all_sends,
+                samples=samples,
+                ps=ps,
+                ds_roles=ds_roles,
+                p_total_slots=p_total_slots,
+                d_total_slots=d_total_slots,
+                p_dram_cap_gib=p_dram_cap_gib,
+                d_plans=d_plans,
+                d_store_cap_by_role=d_store_cap_by_role,
+                hits=hits,
+                tag_by_http=tag_by_http,
+                parent_by_http=parent_by_http,
+            )
+            hourly_rows.append(row)
+    else:
+        n_buckets = max(1, int(math.ceil((span_s - 1e-3) / bucket_s)))
+        for bi in range(n_buckets):
+            b_lo = t0 + bi * bucket_s
+            b_hi = min(hi_window, t0 + (bi + 1) * bucket_s)
+            if b_hi <= b_lo + 1e-3:
+                continue
+            is_partial = (not is_finished) and ((b_hi - b_lo) < bucket_s - 1.0)
+            lbl = format_bucket_label(bi, b_lo, b_hi, t0, bucket_min, partial=is_partial)
+            row = compute_slice(
+                label=lbl,
+                t0=t0,
+                b_lo=b_lo,
+                b_hi=b_hi,
+                inclusive_lo=(bi == 0),
+                all_done=all_done,
+                all_sends=all_sends,
+                samples=samples,
+                ps=ps,
+                ds_roles=ds_roles,
+                p_total_slots=p_total_slots,
+                d_total_slots=d_total_slots,
+                p_dram_cap_gib=p_dram_cap_gib,
+                d_plans=d_plans,
+                d_store_cap_by_role=d_store_cap_by_role,
+                hits=hits,
+                tag_by_http=tag_by_http,
+                parent_by_http=parent_by_http,
+            )
+            hourly_rows.append(row)
+
+        if n_full >= 1 and has_partial_tail:
+            full_hi = t0 + n_full * bucket_s
+            fh_s = f"{n_full}h" if abs(bucket_min - 60.0) < 1e-6 else f"{int(round(n_full * bucket_min))}m"
+            full_hours_window = compute_slice(
+                label=f"整点累计 (0-{fh_s})",
+                t0=t0,
+                b_lo=t0,
+                b_hi=full_hi,
+                inclusive_lo=True,
+                all_done=all_done,
+                all_sends=all_sends,
+                samples=samples,
+                ps=ps,
+                ds_roles=ds_roles,
+                p_total_slots=p_total_slots,
+                d_total_slots=d_total_slots,
+                p_dram_cap_gib=p_dram_cap_gib,
+                d_plans=d_plans,
+                d_store_cap_by_role=d_store_cap_by_role,
+                hits=hits,
+                tag_by_http=tag_by_http,
+                parent_by_http=parent_by_http,
+            )
 
     win_h = span_s / 3600.0
     win_h_s = f"{int(round(win_h))}h" if abs(win_h - round(win_h)) < 1e-2 else f"{win_h:.2f}h"
-    ov_prefix = "去排空整体" if (is_finished or max_hours is not None or full_hours_only) else "累计至今"
+    if include_drain and is_finished:
+        ov_prefix = "全部数据(含排空)"
+    elif windows is not None:
+        ov_prefix = "全部数据"
+    elif is_finished or max_hours is not None or full_hours_only:
+        ov_prefix = "去排空整体"
+    else:
+        ov_prefix = "累计至今"
     overall = compute_slice(
         label=f"{ov_prefix} (0-{win_h_s})",
         t0=t0,
@@ -798,11 +873,12 @@ def save_bundle(out_dir: Path, prefix: str, rep: dict) -> Path:
     return out_dir / f"{prefix}.md"
 
 
-def watch_loop(target: Path | None, args: argparse.Namespace) -> None:
+def watch_loop(target: Path | None, args: argparse.Namespace, parsed_windows: list[tuple[str, float, float]] | None) -> None:
     interval = max(5.0, float(args.watch))
     frozen_hours: dict[str, set[int]] = {}
     saw_in_progress: set[str] = set()
     last_rep: dict | None = None
+    save_prefix = "window-report" if parsed_windows is not None else "hourly-report"
     try:
         while True:
             now_s = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -813,6 +889,8 @@ def watch_loop(target: Path | None, args: argparse.Namespace) -> None:
                     fetch_dlog=args.fetch_dlog,
                     max_hours=args.max_hours,
                     full_hours_only=args.full_hours_only,
+                    windows=parsed_windows,
+                    include_drain=args.include_drain,
                     cache_fetched=(not args.no_save),
                 )
             except (FileNotFoundError, RuntimeError) as wait_msg:
@@ -829,8 +907,7 @@ def watch_loop(target: Path | None, args: argparse.Namespace) -> None:
             saved_snaps = frozen_hours.setdefault(rpath, set())
 
             if not args.no_save:
-                # Freeze exact whole-hour snapshots (hourly-1h, hourly-2h, ...) as each full hour finishes
-                if abs(args.bucket_min - 60.0) < 1e-6:
+                if parsed_windows is None and abs(args.bucket_min - 60.0) < 1e-6:
                     for h_idx in range(1, rep["completed_full_buckets"] + 1):
                         if h_idx not in saved_snaps:
                             snap_rep = analyze_run_hourly(
@@ -842,47 +919,52 @@ def watch_loop(target: Path | None, args: argparse.Namespace) -> None:
                             )
                             save_bundle(out_dir, f"hourly-{h_idx}h", snap_rep)
                             saved_snaps.add(h_idx)
-                save_bundle(out_dir, "hourly-report", rep)
+                save_bundle(out_dir, save_prefix, rep)
 
             snaps_str = (
                 "已冻结整点快照: " + ", ".join(f"hourly-{k}h.md" for k in sorted(saved_snaps))
                 if saved_snaps
-                else "尚未满第 1 小时（满整点将自动冻结 hourly-1h/2h/...）"
+                else (f"自定义窗口已实时写入 {save_prefix}.md" if parsed_windows is not None else "尚未满第 1 小时（满整点将自动冻结 hourly-1h/2h/...）")
             )
             idle_tag = " | 当前展示最近已结束跑次，等待新压测启动..." if (target is None and rep["status"] == "DONE" and rpath not in saw_in_progress) else ""
             notice = f"刷新于 {now_s}（每 {interval:g}s，Ctrl+C 退出并保存）| {snaps_str}{idle_tag}"
             sys.stdout.write("\033[H\033[2J" + render_markdown(rep, extra_notice=notice))
             sys.stdout.flush()
             if rep["status"] == "DONE" and (target is not None or rpath in saw_in_progress):
-                sys.stderr.write(f"\n压测已完成，最终报表已保存至: {out_dir / 'hourly-report.md'}\n")
+                sys.stderr.write(f"\n压测已完成，最终报表已保存至: {out_dir / f'{save_prefix}.md'}\n")
                 return
             time.sleep(interval)
     except KeyboardInterrupt:
         if last_rep is not None and not args.no_save:
             out_dir = args.out_dir if args.out_dir is not None else Path(last_rep["run_path"])
-            p = save_bundle(out_dir, "hourly-report", last_rep)
+            p = save_bundle(out_dir, save_prefix, last_rep)
             sys.stderr.write(f"\n已退出实时监控，最新报表已保存: {p} (.csv, .json)\n")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Hourly + non-drain overall metrics reporter & live monitor")
+    ap = argparse.ArgumentParser(description="Hourly / custom-window + overall metrics reporter & live monitor")
     ap.add_argument("runs", nargs="*", type=Path, help="Run dir(s) (trial, perf, or perf/p1); defaults to latest")
     ap.add_argument("--bucket-min", type=float, default=60.0, help="Bucket width in minutes (default 60)")
-    ap.add_argument("--max-hours", type=float, default=None, help="Cap analysis window at first H hours (e.g. --max-hours 2)")
+    ap.add_argument("--windows", type=str, default=None, help="Custom slices, e.g. '0-1h,1h-1.5h' or '0-60m,60m-90m'")
+    ap.add_argument("--max-hours", type=float, default=None, help="Cap analysis window at first H hours (e.g. --max-hours 1.5)")
     ap.add_argument("--full-hours-only", action="store_true", help="Drop trailing partial hour and compute overall over completed full hours only")
-    ap.add_argument("--watch", nargs="?", const=30.0, type=float, default=None, help="Live refresh every N seconds (default 30) and auto-save hourly-1h/2h/... snapshots")
+    ap.add_argument("--include-drain", action="store_true", help="Include post-deadline drain requests in overall window for completed runs")
+    ap.add_argument("--watch", nargs="?", const=30.0, type=float, default=None, help="Live refresh every N seconds (default 30) and auto-save snapshots")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: each run's perf/p1)")
     ap.add_argument("--fetch-dlog", action="store_true", help="Fetch d.log via SSH once if local d-kv-summary.log is missing")
-    ap.add_argument("--no-save", action="store_true", help="Print only, do not write hourly-report.{md,csv,json}")
+    ap.add_argument("--no-save", action="store_true", help="Print only, do not write report files")
     ap.add_argument("--json", action="store_true", help="Print JSON instead of Markdown")
     args = ap.parse_args()
 
+    parsed_windows = parse_windows(args.windows) if args.windows else None
+
     if args.watch is not None:
         target = args.runs[0] if args.runs else None
-        watch_loop(target, args)
+        watch_loop(target, args, parsed_windows)
         return
 
     targets = args.runs if args.runs else [None]
+    base_prefix = "window-report" if parsed_windows is not None else "hourly-report"
     reports = []
     for t in targets:
         rep = analyze_run_hourly(
@@ -891,12 +973,14 @@ def main() -> None:
             fetch_dlog=args.fetch_dlog,
             max_hours=args.max_hours,
             full_hours_only=args.full_hours_only,
+            windows=parsed_windows,
+            include_drain=args.include_drain,
             cache_fetched=(not args.no_save),
         )
         reports.append(rep)
         if not args.no_save:
             out_dir = args.out_dir if args.out_dir is not None else Path(rep["run_path"])
-            prefix = f"hourly-report_{rep['case']}_{Path(rep['run_path']).parts[-3]}" if (args.out_dir is not None and len(targets) > 1) else "hourly-report"
+            prefix = f"{base_prefix}_{rep['case']}_{Path(rep['run_path']).parts[-3]}" if (args.out_dir is not None and len(targets) > 1) else base_prefix
             saved_p = save_bundle(out_dir, prefix, rep)
             sys.stderr.write(f"Saved: {saved_p} (.csv, .json)\n")
         if not args.json:
