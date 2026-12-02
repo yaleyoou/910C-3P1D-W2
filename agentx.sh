@@ -218,6 +218,7 @@ for group in "${groups[@]}"; do
   test -s "$pout/logs/d-dram-hits.jsonl" || { echo "Missing Scheme-1 hit log: $pout/logs/d-dram-hits.jsonl (check dhook sync)" >&2; exit 1; }
   python3 tools/analyze_d_dram_hits.py "$pout" | write_root "$pout/d-dram-hits-report.md"
   python3 tools/analyze_d_dram_hits.py "$pout" --json | write_root "$pout/d-dram-hits-report.json"
+  python3 tools/report_hourly.py "$pout" >/dev/null
   bash watch.sh --once --run "$pout" --save "$pout/watch-final" >/dev/null
   done_runs=()
   seen=" "
@@ -234,6 +235,7 @@ for group in "${groups[@]}"; do
   echo "Result MD:    $pout/result.md"
   echo "Window MD:    $pout/result-window.md"
   echo "Detailed MD:  $pout/detailed-report.md"
+  echo "Hourly MD:    $pout/hourly-report.md"
   echo "DRAM Hits MD: $pout/d-dram-hits-report.md"
   echo "Watch Final:  $pout/watch-final.txt"
   echo "Summary MD:   $base/runs/summary_${run_tag}.md"
