@@ -163,6 +163,7 @@ class ProxyState:
         self.metaserver_dispatch_tasks = {}
         self.metaserver_hit_recorded = set()
         self.metaserver_lock = asyncio.Lock()
+        os.umask(0o022)
         dram_hit_log = os.environ.get("PROXY_DRAM_HIT_LOG", "/run-data/logs/d-dram-hits.jsonl")
         self.dram_hit_fp = open(dram_hit_log, "a", buffering=1)
 
