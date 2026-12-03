@@ -23,6 +23,8 @@ import report_hourly as rh
 
 BLOCK_SIZE = 128
 MAIN_BYTES_PER_TOK = 78 * (512 + 64) * 2  # 89,856 B/tok (BF16 Main MLA KV)
+IDX_BYTES_PER_TOK = 21 * 256              # 5,376 B/tok (21 full Indexer K layers)
+MC_MAIN_RATIO_DEFAULT = MAIN_BYTES_PER_TOK / (MAIN_BYTES_PER_TOK + IDX_BYTES_PER_TOK)  # 89856/95232 = 0.94354839
 GIB = float(1 << 30)
 
 CDF_QS = (
@@ -170,7 +172,7 @@ def main() -> None:
     ap.add_argument("run", nargs="?", type=Path, default=None, help="Run dir (trial, perf, or perf/p1); defaults to latest")
     ap.add_argument("--win", type=str, default="7200-9600", help="Steady-state window in seconds, e.g. 7200-9600 (clamped to actual elapsed)")
     ap.add_argument("--max-min", type=int, default=180, help="Max minute for 5-min HIT_5M series (default 180)")
-    ap.add_argument("--mc-main-ratio", type=float, default=1.0, help="Main-KV share of Mooncake bytes (1.0 if Main-only, 0.94355 if Main+Indexer)")
+    ap.add_argument("--mc-main-ratio", type=float, default=MC_MAIN_RATIO_DEFAULT, help="Main-KV share of Mooncake bytes (verified 89856/95232 = 0.94354839 on 910C)")
     ap.add_argument("--fetch-dlog", action="store_true", help="Fetch d.log via SSH if d-kv-summary.log is missing")
     args = ap.parse_args()
 
