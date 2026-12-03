@@ -40,10 +40,16 @@ LEN_BUCKETS = (
 )
 
 
-def parse_win(spec: str) -> tuple[float, float]:
-    if "-" not in spec:
-        raise ValueError(f"Invalid --win {spec!r}; expected 'lo-hi' in seconds (e.g. 7200-9600)")
-    a_s, b_s = spec.split("-", 1)
+def parse_win(spec: str, cap_s: float) -> tuple[float, float]:
+    s = spec.strip().lower()
+    if s.startswith("last"):
+        span_s = float(s[4:].rstrip("s"))
+        if span_s <= 0:
+            raise ValueError(f"Invalid --win {spec!r}; span must be > 0")
+        return max(0.0, cap_s - span_s), cap_s
+    if "-" not in s:
+        raise ValueError(f"Invalid --win {spec!r}; expected 'lo-hi' or 'last1800'")
+    a_s, b_s = s.split("-", 1)
     lo_s = float(a_s.rstrip("s"))
     hi_s = float(b_s.rstrip("s"))
     if lo_s < 0 or hi_s <= lo_s:
@@ -170,8 +176,8 @@ def check_reconciliation(events: list[dict], hits: list[dict]) -> tuple[int, int
 def main() -> None:
     ap = argparse.ArgumentParser(description="Emit <=80-char compact §5 plotting summary for Baseline runs")
     ap.add_argument("run", nargs="?", type=Path, default=None, help="Run dir (trial, perf, or perf/p1); defaults to latest")
-    ap.add_argument("--win", type=str, default="7200-9600", help="Steady-state window in seconds, e.g. 7200-9600 (clamped to actual elapsed)")
-    ap.add_argument("--max-min", type=int, default=180, help="Max minute for 5-min HIT_5M series (default 180)")
+    ap.add_argument("--win", type=str, default="last1800", help="Steady-state window: 'last1800' (default) or 'lo-hi' seconds (e.g. 7200-9600)")
+    ap.add_argument("--max-min", type=int, default=180, help="Max minute cap for HIT_5M & 'last<N>' steady window (default 180)")
     ap.add_argument("--mc-main-ratio", type=float, default=MC_MAIN_RATIO_DEFAULT, help="Main-KV share of Mooncake bytes (verified 89856/95232 = 0.94354839 on 910C)")
     ap.add_argument("--fetch-dlog", action="store_true", help="Fetch d.log via SSH if d-kv-summary.log is missing")
     args = ap.parse_args()
@@ -207,7 +213,8 @@ def main() -> None:
     )
     elapsed_s = max(1.0, last_obs - t0)
 
-    win_lo_rel, win_hi_rel = parse_win(args.win)
+    cap_s = min(elapsed_s, float(args.max_min) * 60.0)
+    win_lo_rel, win_hi_rel = parse_win(args.win, cap_s)
     win_hi_rel = min(win_hi_rel, elapsed_s)
     if win_hi_rel <= win_lo_rel:
         raise SystemExit(f"Steady window {args.win} exceeds elapsed {elapsed_s:.1f}s; pass --win <lo>-<hi>")
@@ -362,8 +369,8 @@ def main() -> None:
                 f"mean={statistics.fmean(vals):.1f}"
             )
 
-    lines.append("HIT_5M: min : hit% / outTps / stG / dG / dupG / dTokHit%")
-    max_s = min(elapsed_s, float(args.max_min) * 60.0)
+    lines.append("HIT_5M: min : hit% / outTps / meanT / stG / dG / dupG / dTok%")
+    max_s = cap_s
     b_idx = 0
     while b_idx * 300.0 < max_s - 1.0:
         b_lo = t0 + b_idx * 300.0
@@ -375,6 +382,8 @@ def main() -> None:
         b_ht, b_he = prefix_hit_rates(samples, ps, b_lo, b_hi)
         b_done = [r for r in dones if b_lo < float(r["end_unix"]) <= b_hi]
         b_out_tps = sum(int(r["usage"]["completion_tokens"]) for r in b_done) / dur
+        b_ttfts = [float(r["ttft_s"]) for r in b_done if r.get("ttft_s") is not None]
+        b_mean_t = statistics.fmean(b_ttfts) if b_ttfts else None
         b_ov = integrate_overlap_slice(
             decode_reqs, samples, b_lo, b_hi, ds_roles, d_host_gib,
             args.mc_main_ratio, (b_he / 100.0) if b_he is not None else 0.0,
@@ -383,10 +392,11 @@ def main() -> None:
         b_pt = sum(int(h["prompt_tokens"]) for h in b_hits)
         b_dtok = (100.0 * sum(int(h["local_hit_tokens"]) for h in b_hits) / b_pt) if b_pt > 0 else None
         h_s = f"{b_ht:5.1f}" if b_ht is not None else "    -"
+        t_s = f"{b_mean_t:5.1f}" if b_mean_t is not None else "    -"
         d_s = f"{b_dtok:5.1f}" if b_dtok is not None else "    -"
         lines.append(
-            f"  {mid_m:5.1f} : {h_s}% / {b_out_tps:6.1f} / {b_ov['st']:6.1f} / "
-            f"{b_ov['dP']:6.1f} / {b_ov['dup_upper']:6.1f} / {d_s}%"
+            f"  {mid_m:5.1f} : {h_s}% / {b_out_tps:6.1f} / {t_s} / "
+            f"{b_ov['st']:6.1f} / {b_ov['dP']:6.1f} / {b_ov['dup_upper']:6.1f} / {d_s}%"
         )
         b_idx += 1
 
