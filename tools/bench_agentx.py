@@ -15,6 +15,9 @@ from telemetry import sample, scrape
 os.umask(0o022)
 p = Path('/run-data')
 ip = os.environ['P1']
+workload = os.environ.get('AGENTX_WORKLOAD', 'agentx')
+if workload not in ('agentx', 'openswe'):
+    raise SystemExit(f'Unsupported AGENTX_WORKLOAD={workload!r} (expected agentx or openswe)')
 trace_rel = os.environ.get('AGENTX_TRACES', '/deploy/data/traces.jsonl')
 duration = os.environ.get('AGENTX_DURATION', '3600')
 concurrency = os.environ.get('AGENTX_CONCURRENCY', '16')
@@ -33,6 +36,11 @@ tokenizer_path = os.environ.get('AGENTX_TOKENIZER', '/models/glm-q')
 
 assert os.environ['ROLE'] == 'p1'
 assert Path(trace_rel).is_file(), f'Trace file not found inside container: {trace_rel}'
+openswe_script = Path(trace_rel).parent / 'replay_openswe.py'
+if workload == 'openswe':
+    openswe_meta = Path(trace_rel).with_suffix('.meta.json')
+    assert openswe_script.is_file(), f'Missing Open-SWE replay script: {openswe_script}'
+    assert openswe_meta.is_file(), f'Missing Open-SWE sidecar meta: {openswe_meta}'
 
 active_p = [r for r in ('P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7') if os.environ.get(r)]
 active_d = [r for r in ('D', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7') if os.environ.get(r)]
@@ -78,16 +86,17 @@ else:
     'hosts': [os.environ[k] for k in active_roles],
     'duration_s': float(duration),
     'concurrency': int(concurrency),
+    'workload': workload,
     'traces': trace_rel,
-    'reuse_decoded_tokens': reuse_decoded,
-    'reuse_policy': reuse_policy if reuse_decoded else 'off',
-    'out_scale': out_scale,
-    'out_min': out_min,
-    'out_max': out_max,
-    'extra_think_tokens': extra_think_tokens,
-    'max_seq_tokens': max_seq_tokens,
-    'strict_token_ids': strict_token_ids,
-    'snapshot_secs': snapshot_secs,
+    'reuse_decoded_tokens': True if workload == 'openswe' else reuse_decoded,
+    'reuse_policy': 'openswe_closed_loop' if workload == 'openswe' else (reuse_policy if reuse_decoded else 'off'),
+    'out_scale': 1.0 if workload == 'openswe' else out_scale,
+    'out_min': 0 if workload == 'openswe' else out_min,
+    'out_max': 0 if workload == 'openswe' else out_max,
+    'extra_think_tokens': 0 if workload == 'openswe' else extra_think_tokens,
+    'max_seq_tokens': 253952 if workload == 'openswe' else max_seq_tokens,
+    'strict_token_ids': True if workload == 'openswe' else strict_token_ids,
+    'snapshot_secs': (snapshot_secs or '3600,7200,10800') if workload == 'openswe' else snapshot_secs,
 }))
 
 before = sample()
@@ -100,35 +109,52 @@ tel = subprocess.Popen([sys.executable, '/deploy/tools/telemetry.py', str(p / 'm
 try:
     time.sleep(5)
     assert tel.poll() is None, 'telemetry failed to start'
-    cmd = [
-        sys.executable, '/deploy/tools/replay_agentx.py',
-        trace_rel, str(p / 'agentx-client'),
-        '--url', f'http://{ip}:8300/v1/completions',
-        '--duration', str(duration),
-        '--concurrency', str(concurrency),
-    ]
-    if hard_stop:
-        cmd.append('--hard-stop')
-    if reuse_decoded:
-        cmd.extend([
-            '--reuse-decoded-tokens',
-            '--reuse-policy', reuse_policy,
-            '--tokenizer', tokenizer_path,
-        ])
-    if strict_token_ids:
-        cmd.append('--strict-token-ids')
-    if abs(out_scale - 1.0) > 1e-9:
-        cmd.extend(['--out-scale', str(out_scale)])
-    if out_min > 0:
-        cmd.extend(['--out-min', str(out_min)])
-    if out_max > 0:
-        cmd.extend(['--out-max', str(out_max)])
-    if extra_think_tokens > 0:
-        cmd.extend(['--extra-think-tokens', str(extra_think_tokens)])
-    if max_seq_tokens > 0:
-        cmd.extend(['--max-seq-tokens', str(max_seq_tokens)])
-    if snapshot_secs:
-        cmd.extend(['--snapshot-secs', snapshot_secs])
+    if workload == 'openswe':
+        cmd = [
+            sys.executable, '-u', str(openswe_script),
+            '--prepared', trace_rel,
+            '--out-dir', str(p / 'agentx-client'),
+            '--url', f'http://{ip}:8300/v1/completions',
+            '--model', 'glm-5',
+            '--out-mode', 'trace',
+            '--concurrency', str(concurrency),
+            '--duration', str(duration),
+            '--grace-period', '7200',
+            '--request-timeout', '7200',
+            '--max-seq-tokens', '253952',
+            '--snapshot-secs', snapshot_secs or '3600,7200,10800',
+            '--fail-fast',
+        ]
+    else:
+        cmd = [
+            sys.executable, '/deploy/tools/replay_agentx.py',
+            trace_rel, str(p / 'agentx-client'),
+            '--url', f'http://{ip}:8300/v1/completions',
+            '--duration', str(duration),
+            '--concurrency', str(concurrency),
+        ]
+        if hard_stop:
+            cmd.append('--hard-stop')
+        if reuse_decoded:
+            cmd.extend([
+                '--reuse-decoded-tokens',
+                '--reuse-policy', reuse_policy,
+                '--tokenizer', tokenizer_path,
+            ])
+        if strict_token_ids:
+            cmd.append('--strict-token-ids')
+        if abs(out_scale - 1.0) > 1e-9:
+            cmd.extend(['--out-scale', str(out_scale)])
+        if out_min > 0:
+            cmd.extend(['--out-min', str(out_min)])
+        if out_max > 0:
+            cmd.extend(['--out-max', str(out_max)])
+        if extra_think_tokens > 0:
+            cmd.extend(['--extra-think-tokens', str(extra_think_tokens)])
+        if max_seq_tokens > 0:
+            cmd.extend(['--max-seq-tokens', str(max_seq_tokens)])
+        if snapshot_secs:
+            cmd.extend(['--snapshot-secs', snapshot_secs])
     alert_path = p / 'logs/fatal-alert.json'
     replay = subprocess.Popen(cmd)
     try:

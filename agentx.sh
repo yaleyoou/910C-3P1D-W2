@@ -185,6 +185,7 @@ for group in "${groups[@]}"; do
   ready "http://$P1:8300/healthcheck"
 
   as_root "${dkr[@]}" exec \
+    -e "AGENTX_WORKLOAD=${AGENTX_WORKLOAD:-agentx}" \
     -e "AGENTX_TRACES=$traces_in_container" \
     -e "AGENTX_DURATION=$duration" \
     -e "AGENTX_CONCURRENCY=$concurrency" \
