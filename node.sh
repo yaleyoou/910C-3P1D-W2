@@ -70,6 +70,8 @@ case $D_DP in 1|2|4|8|16) ;; *) echo "cluster.env: D_DP=$D_DP must divide 16 (1/
 D_TP=$((16 / D_DP))
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
 case $INDEXER_KV_DTYPE in bf16|int8) ;; *) echo "cluster.env: INDEXER_KV_DTYPE=$INDEXER_KV_DTYPE must be bf16 or int8" >&2; exit 1 ;; esac
+QUANTIZATION=${QUANTIZATION:-ascend}
+case $QUANTIZATION in ascend|compressed-tensors|fp8|deepseek_v4_fp8|modelopt_mxfp8|mxfp8) ;; *) echo "cluster.env: unsupported QUANTIZATION=$QUANTIZATION" >&2; exit 1 ;; esac
 max_sparse=$((4096 / D_TP))
 P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-4096}
 P_PREFIX_CACHE=${P_PREFIX_CACHE:-1}
@@ -117,8 +119,8 @@ mkdir -p "$(dirname "$output")"; mkdir "$output"; mkdir "$output/logs"
 if [[ -n ${SUDO_USER:-} ]]; then chown "$SUDO_USER" "$output" "$output/logs"; fi
 chmod a+rX "$PWD/runs" "$PWD/runs/$CASE" "$PWD/runs/$CASE/$TRIAL" "$PWD/runs/$CASE/$TRIAL/$PHASE" "$output" "$output/logs" 2>/dev/null || true
 cp cluster.env cases.tsv "$output/"
-export P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS
-args=(); for var in P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
+export P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE QUANTIZATION P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS
+args=(); for var in P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE QUANTIZATION P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
   -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \

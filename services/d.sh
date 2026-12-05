@@ -26,6 +26,7 @@ D_DP=${D_DP:-1}
 D_TP=$((16 / D_DP))
 D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-20}
 INDEXER_KV_DTYPE=${INDEXER_KV_DTYPE:-bf16}
+QUANTIZATION=${QUANTIZATION:-ascend}
 cg_sizes="1"
 last_cg=1
 for sz in 2 4 8 16 32 48 64; do
@@ -51,7 +52,7 @@ exec vllm serve /models/glm-q \
     --pipeline-parallel-size 1 \
     --enable-expert-parallel \
     --distributed-executor-backend mp \
-    --quantization ascend \
+    --quantization "$QUANTIZATION" \
     --dtype bfloat16 \
     --kv-cache-dtype bfloat16 \
     --attention-config '{"indexer_kv_dtype":"'"$INDEXER_KV_DTYPE"'"}' \
