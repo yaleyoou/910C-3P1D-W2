@@ -51,6 +51,11 @@ if [[ -z $IFACE ]] || ! ip -4 -o addr show dev "$IFACE" | grep -F " $NODE_IP/" >
 fi
 MODEL_DIR=${!model_override:-$MODEL_DIR}
 [[ $MODEL_DIR == /* && -s "$MODEL_DIR/config.json" ]] || { echo "$ROLE: missing $MODEL_DIR/config.json or path not absolute" >&2; exit 1; }
+model_mounts=(-v "$MODEL_DIR:/models/glm-q:ro")
+if [[ -n ${MODEL_CONFIG_FILE:-} ]]; then
+  [[ $MODEL_CONFIG_FILE == /* && -s "$MODEL_CONFIG_FILE" ]] || { echo "$ROLE: missing MODEL_CONFIG_FILE=$MODEL_CONFIG_FILE or path not absolute" >&2; exit 1; }
+  model_mounts+=(-v "$MODEL_CONFIG_FILE:/models/glm-q/config.json:ro")
+fi
 python3 tools/check_model.py "$MODEL_DIR"
 docker image inspect "$IMAGE" >/dev/null
 devices=()
@@ -123,7 +128,7 @@ export P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE
 args=(); for var in P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE QUANTIZATION P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
-  -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \
+  -v "$PWD:/deploy:ro" -v "$output:/run-data" "${model_mounts[@]}" \
   -v "glm52-3p1d-cache-$ROLE:/root/.cache" --entrypoint bash "$IMAGE" -c 'trap "exit 0" TERM INT; while :; do sleep 5 & wait $!; done'
 docker exec "$NAME" python3 /deploy/tools/logger_fix.py
 inside() { docker exec -d "$NAME" bash "/deploy/services/$1.sh"; }
