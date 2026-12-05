@@ -25,3 +25,5 @@ B4P2D_3072G	0	128	512	8192	1	20	4	0.1
 B3P3D_3T	0	128	512	8192	0	20	4	0.25
 # B3P3D_1152G：3P×128 GiB Store (384 GiB) + 3D×(4DP×64 GiB HiSparse=768 GiB)，共 1152 GiB；P max-num-seqs=4，D max-num-seqs=17（12DP共204槽），watermark=0.2。
 B3P3D_1152G	0	64	128	8192	1	17	4	0.2
+# B5P3D_4T：5P×512 GiB Store (2.5 TiB) + 3D×(4DP×128 GiB HiSparse=1.5 TiB)，共 4096 GiB (4 TiB)；P max-num-seqs=4（10DP共40槽），D max-num-seqs=20（12DP共240槽），P_prefix_cache=1，watermark=0.25。
+B5P3D_4T	0	128	512	8192	1	20	4	0.25
