@@ -45,6 +45,20 @@ def sample_at_or_before(samples: list[dict], ts: float) -> dict:
     return chosen
 
 
+def _percentile(vals: list[float], p: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    return s[min(len(s) - 1, int((len(s) - 1) * p))]
+
+
+def _send_prompt_tokens(ev: dict) -> int:
+    val = ev.get('expected_prompt_tokens')
+    if val is None:
+        val = ev.get('prompt_tokens')
+    return int(val or 0)
+
+
 def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None = None) -> dict:
     s = read_json(run_dir / 'agentx-client/summary.json')
     g = read_json(run_dir / 'params.json')
@@ -83,7 +97,7 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
         if scope == 'window' and ev_p.is_file():
             for ev in read_jsonl(ev_p):
                 if ev.get('event') == 'send' and lo <= float(ev.get('wall_time') or 0.0) <= hi:
-                    sent_in += int(ev.get('expected_prompt_tokens') or 0)
+                    sent_in += _send_prompt_tokens(ev)
         q_total = float(sent_in if sent_in > 0 else bucket['input_tokens'])
     hit_pct = min(100.0, 100.0 * h_total / q_total) if q_total > 0 else 0.0
 
@@ -112,6 +126,18 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
     d_cap_wait = avg(lambda x: sum(x[dr]['capacity'] for dr in ds_roles if dr in x))
     d_store_avg = avg(lambda x: sum(x['master'].get(dr + '_segment_allocated_bytes', 0.0) for dr in ds_roles))
     d_kv_avg = 100.0 * avg(lambda x: sum(x[dr]['kv_usage'] for dr in ds_roles if dr in x) / max(1, len(ds_roles)))
+    ttft_p95 = bucket.get('ttft_p95_s')
+    if ttft_p95 is None:
+        ev_p = run_dir / 'agentx-client/events.jsonl'
+        if ev_p.is_file():
+            dl = s['deadline_unix']
+            ttfts = [
+                float(ev['ttft_s']) for ev in read_jsonl(ev_p)
+                if ev.get('event') == 'done'
+                and ev.get('ttft_s') is not None
+                and (scope != 'window' or float(ev.get('end_unix') or 0.0) <= dl)
+            ]
+            ttft_p95 = _percentile(ttfts, 0.95)
     return {
         '组别': g['case'],
         'D Store / sparse（GiB）': f"{d_store_label} / {sparse_label}",
@@ -123,7 +149,7 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
         '失败请求': s['requests_failed'],
         '输出 tok/s': bucket['output_tokens_per_s'],
         'TTFT 均值 s': bucket['ttft_mean_s'] or 0.0,
-        'TTFT P95 s': bucket['ttft_p95_s'] or 0.0,
+        'TTFT P95 s': ttft_p95 or 0.0,
         '平均 TPOT ms': bucket['tpot_mean_ms'] or 0.0,
         'P 平均排队数': sum(v['queue'] for v in per_p.values()),
         'D 平均容量等待数': d_cap_wait,

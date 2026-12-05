@@ -380,7 +380,8 @@ def extract_run(
         if scope == "window" and events:
             for ev in events:
                 if ev.get("event") == "send" and lo <= float(ev.get("wall_time") or 0.0) <= hi:
-                    sent_in += int(ev.get("expected_prompt_tokens") or 0)
+                    pt_ev = ev.get("expected_prompt_tokens")
+                    sent_in += int(pt_ev if pt_ev is not None else (ev.get("prompt_tokens") or 0))
         q_tot = float(sent_in if sent_in > 0 else in_tokens)
         q_source = "client_prompt_tokens_fallback"
 
@@ -707,12 +708,16 @@ def render_single_markdown(r: dict) -> str:
     ]
     tr = r.get("thinking_replay")
     if isinstance(tr, dict) and tr.get("enabled"):
+        _dr = tr.get("decoded_reuse_ratio")
+        if _dr is None:
+            _cap = float(tr.get("total_captured_decoded_tokens") or 0.0)
+            _dr = (float(tr.get("total_reused_decoded_tokens") or 0.0) / _cap) if _cap > 0 else 0.0
         out.append(
             f"- **闭环 Thinking 解码复用**：`policy={tr.get('reuse_policy', 'preserve')}`, `out_scale={tr.get('out_scale', 1.0)}`, "
             f"`out_clamp=[{tr.get('out_min', 0)},{tr.get('out_max', 0)}]`, `max_seq={tr.get('max_seq_tokens', 256000)}`, `strict_ids={tr.get('strict_token_ids', False)}` | "
             f"复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | "
             f"复用解码 tokens `{tr.get('total_reused_decoded_tokens', 0):,}` "
-            f"(`{100.0 * float(tr.get('decoded_reuse_ratio') or 0.0):.1f}%` of captured) | "
+            f"(`{100.0 * float(_dr):.1f}%` of captured) | "
             f"来源 `{tr.get('token_id_sources', {})}`"
         )
     itl = l.get("itl_ms") or {}

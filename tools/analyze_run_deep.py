@@ -796,7 +796,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
     q_source = "prefix_cache_queries_total" if used_local_q else ("external_prefix_cache_queries_total" if used_ext_q else "none")
     if q_tot <= 0 and (loc_tot + ext_tot) > 0:
         sent_in = sum(
-            int(ev.get("expected_prompt_tokens") or 0)
+            int(ev.get("expected_prompt_tokens") if ev.get("expected_prompt_tokens") is not None else (ev.get("prompt_tokens") or 0))
             for ev in all_sends
             if lo <= float(ev.get("wall_time") or 0.0) <= hi
         )
@@ -902,7 +902,7 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
         b_lh = sum(max(0.0, float(sb_hi[p]["local_hit"]) - float(sb_lo[p]["local_hit"])) for p in ps)
         b_ql = sum(max(0.0, float(sb_hi[p]["query"]) - float(sb_lo[p]["query"])) for p in ps)
         b_qe = sum(max(0.0, float(sb_hi[p].get("ext_query", 0.0)) - float(sb_lo[p].get("ext_query", 0.0))) for p in ps)
-        b_q = b_ql if b_ql > 0 else (b_qe if b_qe > 0 else float(sum(int(e.get("expected_prompt_tokens") or 0) for e in sub_send) or b_in))
+        b_q = b_ql if b_ql > 0 else (b_qe if b_qe > 0 else float(sum(int(e.get("expected_prompt_tokens") if e.get("expected_prompt_tokens") is not None else (e.get("prompt_tokens") or 0)) for e in sub_send) or b_in))
         b_hit = min(100.0, 100.0 * (b_lh + b_eh) / b_q) if b_q > 0 else None
 
         b_p_run = weighted_time_stats(samples, b_lo, b_hi, lambda x: sum(float(x[p].get("running", 0.0)) for p in ps))["mean"]
@@ -1351,11 +1351,15 @@ def render_markdown(d: dict) -> str:
         )
 
     if tr.get("enabled") or l["by_match_kind"]:
+        _dr = tr.get("decoded_reuse_ratio")
+        if _dr is None:
+            _cap = float(tr.get("total_captured_decoded_tokens") or 0.0)
+            _dr = (float(tr.get("total_reused_decoded_tokens") or 0.0) / _cap) if _cap > 0 else 0.0
         lines += [
             "",
             "### 6.3 Preserved Thinking 闭环拼接类型拆解",
             f"- **契约**：`policy={tr.get('reuse_policy', '-')}`、`out_scale={tr.get('out_scale', 1.0)}`、`out_clamp=[{tr.get('out_min', 0)}, {tr.get('out_max', 0)}]`、`max_seq={tr.get('max_seq_tokens', 256000)}`、`strict_ids={tr.get('strict_token_ids', False)}`",
-            f"- **复用统计**：复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | 复用解码 `{fmt_num(tr.get('total_reused_decoded_tokens'))}` / 捕获 `{fmt_num(tr.get('total_captured_decoded_tokens'))}` (`{100.0 * float(tr.get('decoded_reuse_ratio') or 0.0):.1f}%`) | 来源 `{tr.get('token_id_sources', {})}`",
+            f"- **复用统计**：复用轮次 `{tr.get('turns_with_decoded_reuse', 0):,}` | 复用解码 `{fmt_num(tr.get('total_reused_decoded_tokens'))}` / 捕获 `{fmt_num(tr.get('total_captured_decoded_tokens'))}` (`{100.0 * float(_dr):.1f}%`) | 来源 `{tr.get('token_id_sources', {})}`",
             "",
             "| 拼接类型（`reuse_match_kind`） | 轮次数 (占比) | 均入 / 均出 | 累计复用解码 tok | TTFT 均 / P95 (s) | TPOT 均 (ms) |",
             "|---|---:|---:|---:|---:|---:|",

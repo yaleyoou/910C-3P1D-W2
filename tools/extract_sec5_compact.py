@@ -273,7 +273,7 @@ def main() -> None:
 
     p_apc = int(g["p_prefix_cache"])
     w_send_toks = float(sum(
-        int(e["expected_prompt_tokens"]) for e in sends
+        int(e["expected_prompt_tokens"] if "expected_prompt_tokens" in e else e["prompt_tokens"]) for e in sends
         if (w_lo <= float(e["wall_time"]) <= w_hi if win_lo_rel == 0.0 else w_lo < float(e["wall_time"]) <= w_hi)
     ))
     hit_tot, hit_ext = prefix_hit_rates(samples, ps, w_lo, w_hi, p_apc, w_send_toks)
@@ -397,7 +397,7 @@ def main() -> None:
         mid_m = ((b_lo + b_hi) * 0.5 - t0) / 60.0
         b_done = [r for r in dones if b_lo < float(r["end_unix"]) <= b_hi]
         b_send_toks = float(sum(
-            int(e["expected_prompt_tokens"]) for e in sends
+            int(e["expected_prompt_tokens"] if "expected_prompt_tokens" in e else e["prompt_tokens"]) for e in sends
             if (b_lo <= float(e["wall_time"]) <= b_hi if b_idx == 0 else b_lo < float(e["wall_time"]) <= b_hi)
         ))
         b_ht, b_he = prefix_hit_rates(samples, ps, b_lo, b_hi, p_apc, b_send_toks)

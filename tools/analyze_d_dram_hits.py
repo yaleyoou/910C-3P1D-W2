@@ -35,16 +35,24 @@ def analyze_run(pdir: Path) -> dict:
     parent_by_http: dict[str, str] = {}
     http_by_req_id: dict[str, str] = {}
     done_http_ids: list[str] = []
+    seen_send = False
+    seen_http_send = False
     ev_path = pdir / "agentx-client/events.jsonl"
     if ev_path.is_file():
-        for e in load_jsonl(ev_path):
-            ev_type = e["event"]
-            if ev_type == "send" and "http_request_id" in e:
-                http_by_req_id[e["request_id"]] = e["http_request_id"]
-                if "parent_http_request_id" in e:
-                    parent_by_http[e["http_request_id"]] = e["parent_http_request_id"]
-            elif ev_type == "done":
-                done_http_ids.append(http_by_req_id[e["request_id"]])
+        ev_rows = load_jsonl(ev_path)
+        for e in ev_rows:
+            if e["event"] == "send":
+                seen_send = True
+                if "http_request_id" in e:
+                    seen_http_send = True
+                    http_by_req_id[e["request_id"]] = e["http_request_id"]
+                    if "parent_http_request_id" in e:
+                        parent_by_http[e["http_request_id"]] = e["parent_http_request_id"]
+        if seen_http_send:
+            for e in ev_rows:
+                if e["event"] == "done":
+                    done_http_ids.append(http_by_req_id[e["request_id"]])
+    rec_skip_reason = "missing_http_request_id_in_send" if (seen_send and not seen_http_send) else None
 
     reconciliation = None
     if done_http_ids:
@@ -188,6 +196,7 @@ def analyze_run(pdir: Path) -> dict:
             "followup_diff_tag_decode_hit": followup_diff_tag_decode_hit,
         },
         "reconciliation": reconciliation,
+        "reconciliation_skipped_reason": rec_skip_reason,
         "by_tag": tag_summary,
     }
 
@@ -196,11 +205,14 @@ def render_markdown(r: dict) -> str:
     sr = r["session_routing"]
     tot_fu = sr["followup_same_tag"] + sr["followup_diff_tag"]
     rec_info = r.get("reconciliation")
-    rec_line = (
-        f"- **完备性核对**：已完成 AgentX 请求 `{rec_info['done_requests']:,}` 条，全部 1:1 匹配命中记录（缺失 `{rec_info['missing_done']}` / 重复 `{rec_info['duplicate_done']}`）"
-        if rec_info is not None
-        else "- **完备性核对**：未发现 `agentx-client/events.jsonl`（跳过请求对账）"
-    )
+    if rec_info is not None:
+        rec_line = (
+            f"- **完备性核对**：已完成 AgentX 请求 `{rec_info['done_requests']:,}` 条，全部 1:1 匹配命中记录（缺失 `{rec_info['missing_done']}` / 重复 `{rec_info['duplicate_done']}`）"
+        )
+    elif r.get("reconciliation_skipped_reason") == "missing_http_request_id_in_send":
+        rec_line = "- **完备性核对**：`events.jsonl` 的 `send` 事件未记录 `http_request_id`（跳过 1:1 请求对账与同/跨 Tag 续写归因；全局及分 Tag 命中基于 `d-dram-hits.jsonl` 全量计算）"
+    else:
+        rec_line = "- **完备性核对**：未发现 `agentx-client/events.jsonl`（跳过请求对账）"
     lines = [
         "# D 端按 Tag（`host:dp`）DRAM KV Page 命中分析",
         "",

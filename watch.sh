@@ -574,16 +574,21 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
                 except Exception:
                     continue
                 e = r.get("event")
-                if e == "send":
+                if e == "root_begin":
+                    rid_root = r.get("root_id") or r.get("session_id")
+                    if rid_root:
+                        roots_started_set.add(rid_root)
+                elif e == "send":
                     sent += 1
-                    sent_in_tok += int(r.get("expected_prompt_tokens") or 0)
+                    ept = r.get("expected_prompt_tokens")
+                    sent_in_tok += int(ept if ept is not None else (r.get("prompt_tokens") or 0))
                     cur_inflight += 1
                     if cur_inflight > peak_inflight:
                         peak_inflight = cur_inflight
                     wt = r.get("wall_time")
                     if t0 is None and wt is not None:
                         t0 = float(wt)
-                    rid_root = r.get("root_id")
+                    rid_root = r.get("root_id") or r.get("session_id")
                     if rid_root:
                         roots_started_set.add(rid_root)
                     if r.get("http_request_id") and r.get("parent_http_request_id"):
@@ -611,6 +616,8 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
                     mk = r.get("reuse_match_kind")
                     if mk:
                         match_counts[mk] = match_counts.get(mk, 0) + 1
+                    elif r.get("turn_idx") == 0:
+                        match_counts["fresh"] = match_counts.get("fresh", 0) + 1
                     eu = r.get("end_unix") or r.get("wall_time")
                     tf = float(r["ttft_s"]) if r.get("ttft_s") is not None else None
                     tp = float(r["tpot_ms"]) if r.get("tpot_ms") is not None else None
@@ -861,14 +868,14 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
     err_s = f"{RED_B}{err}{RST}" if err > 0 else f"{GREEN}0{RST}"
     turn_pct = (100.0 * reused_turns / done) if done else 0.0
     reuse_pct = (100.0 * reused_tok / captured_tok) if captured_tok else 0.0
-    exact_ok = bool(tok_src_counts) and set(tok_src_counts.keys()) == {"vllm_return_token_ids"}
+    exact_ok = bool(tok_src_counts) and set(tok_src_counts.keys()) <= {"vllm_return_token_ids", "choices.token_ids"}
     if params.get("reuse_decoded_tokens") or reused_tok > 0 or tok_src_counts:
         badge = f"{GREEN}exact_ids ✓{RST}" if exact_ok else f"{YELLOW}{','.join(sorted(tok_src_counts)) or params.get('reuse_policy', 'on')}{RST}"
         think_line = f"{GRAY}Think   {RST} reuse={WHITE_B}{fmt_num(reused_tok)}{RST} {DIM}({reuse_pct:.1f}%){RST}  turns={CYAN}{turn_pct:.0f}%{RST}  {badge}"
     else:
         think_line = f"{GRAY}Think   {RST} {DIM}closed-loop reuse OFF{RST}"
     rt_s = f"{roots_done_cnt}/{roots_started_cnt}" if roots_done_cnt is not None else f"-/{roots_started_cnt}"
-    n_app = match_counts.get("spec_append", 0) + match_counts.get("fit_reuse", 0) + match_counts.get("preserve_reuse", 0)
+    n_app = match_counts.get("spec_append", 0) + match_counts.get("fit_reuse", 0) + match_counts.get("preserve_reuse", 0) + match_counts.get("closed_loop", 0)
     n_trm = match_counts.get("spec_trim_delta", 0)
     n_fr = match_counts.get("fresh", 0)
     n_rw = match_counts.get("spec_rewind", 0)

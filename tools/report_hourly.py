@@ -311,7 +311,7 @@ def compute_slice(
     loc_hit = sum(max(0.0, float(sb_hi[p]["local_hit"]) - float(sb_lo[p]["local_hit"])) for p in ps)
     ext_hit = sum(max(0.0, float(sb_hi[p]["ext_hit"]) - float(sb_lo[p]["ext_hit"])) for p in ps)
     q_tot = q_local if q_local > 0 else (
-        q_ext if q_ext > 0 else float(sum(int(e.get("expected_prompt_tokens") or 0) for e in sub_send) or in_tokens)
+        q_ext if q_ext > 0 else float(sum(int(e.get("expected_prompt_tokens") if e.get("expected_prompt_tokens") is not None else (e.get("prompt_tokens") or 0)) for e in sub_send) or in_tokens)
     )
     hbm_hit_pct = min(100.0, 100.0 * loc_hit / q_tot) if q_tot > 0 else None
     mc_hit_pct = min(100.0, 100.0 * ext_hit / q_tot) if q_tot > 0 else None
