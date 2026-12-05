@@ -69,8 +69,12 @@ def eviction_metrics(text):
     return out
 
 def scrape(role):
-    with opener.open(endpoints[role],timeout=6) as response:
-        data=response.read().decode()
+    url = endpoints[role]
+    try:
+        with opener.open(url, timeout=6) as response:
+            data = response.read().decode()
+    except OSError as exc:
+        raise RuntimeError(f'{role} ({url}): {exc}') from exc
     if role=='master':
         gauges={}
         for name in ('segment_allocated_bytes','segment_total_capacity_bytes'):

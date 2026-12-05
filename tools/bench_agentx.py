@@ -129,7 +129,37 @@ try:
         cmd.extend(['--max-seq-tokens', str(max_seq_tokens)])
     if snapshot_secs:
         cmd.extend(['--snapshot-secs', snapshot_secs])
-    subprocess.run(cmd, check=True)
+    alert_path = p / 'logs/fatal-alert.json'
+    replay = subprocess.Popen(cmd)
+    try:
+        while replay.poll() is None:
+            if alert_path.is_file():
+                alert = json.loads(alert_path.read_text(encoding='utf-8'))
+                replay.terminate()
+                try:
+                    replay.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    replay.kill()
+                    replay.wait()
+                banner = (
+                    '\n' + '=' * 72 + '\n'
+                    f"[FATAL] {alert['message']}\n"
+                    f"节点: {alert['role']} ({alert['host']}:dp{alert['dp']}) | "
+                    f"watermark={alert['watermark']} | SPARSE={alert['sparse_gib']} GiB/DP\n"
+                    f"触发请求: {alert['resumed_req_ids']}\n"
+                    '已立即中止回放，崩溃前干净数据已保留。\n'
+                    + '=' * 72 + '\n'
+                )
+                sys.stderr.write(banner)
+                sys.stderr.flush()
+                raise SystemExit(2)
+            time.sleep(1.0)
+    finally:
+        if replay.poll() is None:
+            replay.terminate()
+            replay.wait()
+    if replay.returncode != 0:
+        raise subprocess.CalledProcessError(replay.returncode, cmd)
     time.sleep(8)
     (p / 'after.json').write_text(json.dumps(sample()))
     assert tel.poll() is None, 'telemetry sampler died during replay'
