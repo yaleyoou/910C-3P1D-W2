@@ -9,7 +9,7 @@ cd "$(dirname "$0")"; base=$PWD
 source cluster.env
 D=${D:-${D1:-}}
 SSH_D=${SSH_D:-${SSH_D1:-}}
-if grep -Eq '^P1=CHANGE_|^P2=CHANGE_|^P3=CHANGE_|^P4=CHANGE_|^D=CHANGE_|^D2=CHANGE_|^D3=CHANGE_' cluster.env; then
+if grep -Eq '^(P[1-7]|D[1-7]?)=CHANGE_' cluster.env; then
   echo "Please fill real IPv4 addresses for active P/D nodes in cluster.env first." >&2
   exit 1
 fi
@@ -19,13 +19,16 @@ python3 tools/verify_runtime.py
 
 roles=(p1)
 hosts=(localhost)
-if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); fi
-if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); fi
-if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); fi
+for n in 2 3 4 5 6 7; do
+  pv="P$n"; sv="SSH_P$n"
+  if [[ -n ${!pv:-} ]]; then roles+=("p$n"); hosts+=("${!sv:-${!pv}}"); fi
+done
 d_indices=()
 roles+=(d); hosts+=("${SSH_D:-$D}"); d_indices+=("$((${#roles[@]} - 1))")
-if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_indices+=("$((${#roles[@]} - 1))"); fi
-if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); d_indices+=("$((${#roles[@]} - 1))"); fi
+for n in 2 3 4 5 6 7; do
+  dv="D$n"; sv="SSH_D$n"
+  if [[ -n ${!dv:-} ]]; then roles+=("d$n"); hosts+=("${!sv:-${!dv}}"); d_indices+=("$((${#roles[@]} - 1))"); fi
+done
 n_nodes=${#roles[@]}
 dkr=(docker)
 [[ -z ${DOCKER_HOST:-} ]] || dkr=(docker -H "$DOCKER_HOST")

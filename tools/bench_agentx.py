@@ -34,8 +34,8 @@ tokenizer_path = os.environ.get('AGENTX_TOKENIZER', '/models/glm-q')
 assert os.environ['ROLE'] == 'p1'
 assert Path(trace_rel).is_file(), f'Trace file not found inside container: {trace_rel}'
 
-active_p = [r for r in ('P1', 'P2', 'P3', 'P4') if os.environ.get(r)]
-active_d = [r for r in ('D', 'D2', 'D3') if os.environ.get(r)]
+active_p = [r for r in ('P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7') if os.environ.get(r)]
+active_d = [r for r in ('D', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7') if os.environ.get(r)]
 active_roles = active_p + active_d
 
 # Wait up to 300s for active nodes' Mooncake Store segments (including delayed store_d) to register

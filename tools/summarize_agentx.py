@@ -65,8 +65,8 @@ def summarize_run(run_dir: Path, scope: str = 'total', details_path: Path | None
         s_lo = samples[0]
         s_hi = samples[-1]
 
-    ps = [p for p in ('P1', 'P2', 'P3', 'P4') if p in before]
-    ds_roles = [d for d in ('D', 'D2', 'D3') if d in before]
+    ps = [p for p in ('P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7') if p in before]
+    ds_roles = [d for d in ('D', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7') if d in before]
     avg = lambda fn: time_mean(samples, lo, hi, fn)
     per_p_q = {}
     for p in ps:

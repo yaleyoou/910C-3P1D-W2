@@ -23,14 +23,17 @@ awk -v g="$group" '$1 !~ /^#/ && $1 != "case" && $1==g{found=1}END{exit !found}'
 roles=(p1)
 hosts=(localhost)
 p_addrs=("$P1:8100")
-if [[ -n ${P2:-} ]]; then roles+=(p2); hosts+=("${SSH_P2:-$P2}"); p_addrs+=("$P2:8100"); fi
-if [[ -n ${P3:-} ]]; then roles+=(p3); hosts+=("${SSH_P3:-$P3}"); p_addrs+=("$P3:8100"); fi
-if [[ -n ${P4:-} ]]; then roles+=(p4); hosts+=("${SSH_P4:-$P4}"); p_addrs+=("$P4:8100"); fi
+for n in 2 3 4 5 6 7; do
+  pv="P$n"; sv="SSH_P$n"
+  if [[ -n ${!pv:-} ]]; then roles+=("p$n"); hosts+=("${!sv:-${!pv}}"); p_addrs+=("${!pv}:8100"); fi
+done
 p_cnt=${#p_addrs[@]}
 d_addrs=("$D:8200")
 roles+=(d); hosts+=("${SSH_D:-$D}")
-if [[ -n ${D2:-} ]]; then roles+=(d2); hosts+=("${SSH_D2:-$D2}"); d_addrs+=("$D2:8200"); fi
-if [[ -n ${D3:-} ]]; then roles+=(d3); hosts+=("${SSH_D3:-$D3}"); d_addrs+=("$D3:8200"); fi
+for n in 2 3 4 5 6 7; do
+  dv="D$n"; sv="SSH_D$n"
+  if [[ -n ${!dv:-} ]]; then roles+=("d$n"); hosts+=("${!sv:-${!dv}}"); d_addrs+=("${!dv}:8200"); fi
+done
 d_cnt=${#d_addrs[@]}
 n_nodes=${#roles[@]}
 name=glm52-3p1d
@@ -130,8 +133,8 @@ import os, sys, time
 sys.path.insert(0, "/deploy/tools")
 from telemetry import scrape
 
-p_roles = [r for r in ("P1", "P2", "P3", "P4") if os.environ.get(r)]
-d_roles = [r for r in ("D", "D2", "D3") if os.environ.get(r)]
+p_roles = [r for r in ("P1", "P2", "P3", "P4", "P5", "P6", "P7") if os.environ.get(r)]
+d_roles = [r for r in ("D", "D2", "D3", "D4", "D5", "D6", "D7") if os.environ.get(r)]
 roles = p_roles + d_roles
 deadline = time.time() + 300
 last_err = None
@@ -159,5 +162,5 @@ echo "Proxy:  http://$P1:8300/v1/completions  (health: http://$P1:8300/healthche
 echo "P:      ${p_addrs[*]}"
 echo "D:      ${d_addrs[*]}"
 echo "Master: http://$P1:50089/metrics"
-echo "Logs:   $base/runs/$group/$tag/perf/<role>/logs  (tail via: bash logs.sh p1|d|d2|d3|proxy|master)"
+echo "Logs:   $base/runs/$group/$tag/perf/<role>/logs  (tail via: bash logs.sh p1..p7|d|d2..d7|proxy|master)"
 echo "Stop:   bash stop.sh"

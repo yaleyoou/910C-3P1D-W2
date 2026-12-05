@@ -576,8 +576,8 @@ def analyze_run(run_arg: Path | None, scope: str = "window", bucket_min: float =
         s_hi = samples[-1]
 
     window_s = max(1e-6, hi - lo)
-    ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
-    ds_roles = [d for d in ("D", "D2", "D3") if d in before] or (["D"] if "D" in before else [])
+    ps = [p for p in ("P1", "P2", "P3", "P4", "P5", "P6", "P7") if p in before]
+    ds_roles = [d for d in ("D", "D2", "D3", "D4", "D5", "D6", "D7") if d in before] or (["D"] if "D" in before else [])
     p_count = g.get("p_count", len(ps))
     d_count = g.get("d_count", len(ds_roles) or 1)
     p_dp = int(g.get("p_dp", 1))

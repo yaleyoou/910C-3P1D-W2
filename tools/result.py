@@ -30,8 +30,8 @@ def summarize(run, details=None, perf_only=False):
     lo,hi=s['first_send_unix'],s['last_done_unix']
     a=read(perf/'before.json');z=read(perf/'after.json')
     samples=[a]+rows(perf/'metrics.jsonl')+[z]
-    ps=[p for p in ('P1','P2','P3','P4') if p in a]
-    ds_roles=[d for d in ('D','D2','D3') if d in a]
+    ps=[p for p in ('P1','P2','P3','P4','P5','P6','P7') if p in a]
+    ds_roles=[d for d in ('D','D2','D3','D4','D5','D6','D7') if d in a]
     def diff(p,k):
         v=[r[p][k] for r in samples]
         assert all(y>=x for x,y in zip(v,v[1:])),(p,k,'counter reset')

@@ -468,24 +468,23 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
 
     # Probe HTTP health in parallel (skip slow probes on already-finished offline runs)
     http_targets = []
+    p_keys = ("P1", "P2", "P3", "P4", "P5", "P6", "P7")
+    d_keys = ("D", "D2", "D3", "D4", "D5", "D6", "D7")
     if not (is_finished and args.once):
-        for k in ("P1", "P2", "P3", "P4"):
+        for k in p_keys:
             if env.get(k):
                 http_targets.append((k, f"http://{env[k]}:8100/health"))
         d1_ip = env.get("D") or env.get("D1") or ""
-        d2_ip = env.get("D2") or ""
-        d3_ip = env.get("D3") or ""
         if d1_ip:
             http_targets.append(("D1", f"http://{d1_ip}:8200/health"))
-        if d2_ip:
-            http_targets.append(("D2", f"http://{d2_ip}:8200/health"))
-        if d3_ip:
-            http_targets.append(("D3", f"http://{d3_ip}:8200/health"))
+        for k in d_keys[1:]:
+            if env.get(k):
+                http_targets.append((k, f"http://{env[k]}:8200/health"))
         if env.get("P1"):
             http_targets.append(("Prx", f"http://{env['P1']}:8300/healthcheck"))
     health = check_all_http(http_targets)
     d_status = health.get("D1", "DOWN")
-    p_status = {k: health.get(k, "DOWN") for k in ("P1", "P2", "P3", "P4") if env.get(k)}
+    p_status = {k: health.get(k, "DOWN") for k in p_keys if env.get(k)}
 
     if not d or not os.path.isdir(d):
         hdr = render_box(
@@ -520,8 +519,8 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
 
     p_dp = int(params.get("p_dp", run_env.get("P_DP") or 1))
     d_dp = int(params.get("d_dp", run_env.get("D_DP") or 1))
-    p_cnt = int(params.get("p_count") or sum(1 for k in ("P1", "P2", "P3", "P4") if run_env.get(k)))
-    d_cnt = max(1, int(params.get("d_count") or sum(1 for k in ("D", "D2", "D3") if (run_env.get(k) or (k == "D" and run_env.get("D1"))))))
+    p_cnt = int(params.get("p_count") or sum(1 for k in p_keys if run_env.get(k)))
+    d_cnt = max(1, int(params.get("d_count") or sum(1 for k in d_keys if (run_env.get(k) or (k == "D" and run_env.get("D1"))))))
     q_ds, q_sp, q_ps = lookup_case_quota(case_name)
     p_store_cfg = int(params.get("ps") if "ps" in params else (q_ps if q_ps is not None else int(run_env.get("P_STORE") or 64)))
     d_store_cfg = int(params.get("ds") if "ds" in params else (q_ds if q_ds is not None else 0))
@@ -883,8 +882,8 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
     left1_box = render_box("Throughput & Preserved Thinking", left1_rows, lw, right_title="done-based")
 
     # --- Telemetry-derived values for Row 1 Right, Row 2, Row 3 ---
-    ps = [k for k in ("P1", "P2", "P3", "P4") if m and k in m]
-    ds_roles = ([k for k in ("D", "D2", "D3") if k in m] or (["D"] if "D" in m else [])) if m else []
+    ps = [k for k in p_keys if m and k in m]
+    ds_roles = ([k for k in d_keys if k in m] or (["D"] if "D" in m else [])) if m else []
     d_cnt_eff = max(1, len(ds_roles)) if ds_roles else d_cnt
     telem_age_s = max(0, int(time.time() - float(m["time"]))) if (m and "time" in m and not is_finished) else 0
 

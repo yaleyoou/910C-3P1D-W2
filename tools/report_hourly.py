@@ -501,8 +501,8 @@ def analyze_run_hourly(
         hi_window = t0 + n_full * bucket_s
         stream_out_window = None
 
-    ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
-    ds_roles = [d for d in ("D", "D2", "D3") if d in before]
+    ps = [p for p in ("P1", "P2", "P3", "P4", "P5", "P6", "P7") if p in before]
+    ds_roles = [d for d in ("D", "D2", "D3", "D4", "D5", "D6", "D7") if d in before]
     p_dp = int(g.get("p_dp", 1))
     d_dp = int(g.get("d_dp", 1))
     p_max_seqs = int(g.get("p_max_num_seqs", 20))

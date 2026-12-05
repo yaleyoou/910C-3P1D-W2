@@ -8,8 +8,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-p_roles = [s for s in ('P1', 'P2', 'P3', 'P4') if os.environ.get(s)]
-d_roles = [s for s in ('D', 'D2', 'D3') if os.environ.get(s)]
+p_roles = [s for s in ('P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7') if os.environ.get(s)]
+d_roles = [s for s in ('D', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7') if os.environ.get(s)]
 roles = p_roles + d_roles
 ip = {s: os.environ[s] for s in roles}
 endpoints = {s: f'http://{ip[s]}:{8200 if s in d_roles else 8100}/metrics' for s in roles}

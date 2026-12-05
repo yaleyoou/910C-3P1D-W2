@@ -9,11 +9,11 @@ mkdir -p /run-data/logs
 exec > /run-data/logs/proxy.log 2>&1
 
 p_hosts=(); p_ports=()
-for h in "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}"; do
+for h in "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}" "${P5:-}" "${P6:-}" "${P7:-}"; do
   if [[ -n $h ]]; then p_hosts+=("$h"); p_ports+=(8100); fi
 done
 d_hosts=(); d_ports=()
-for h in "${D:-${D1:-}}" "${D2:-}" "${D3:-}"; do
+for h in "${D:-${D1:-}}" "${D2:-}" "${D3:-}" "${D4:-}" "${D5:-}" "${D6:-}" "${D7:-}"; do
   if [[ -n $h ]]; then d_hosts+=("$h"); d_ports+=(8200); fi
 done
 exec python3 /deploy/tools/proxy_reliable.py \

@@ -20,28 +20,25 @@ if [[ $action == down ]]; then
   exit
 fi
 [[ $action == up || $action == check ]]
-ROLE=${2:?p1|p2|p3|p4|d|d1|d2|d3}
+ROLE=${2:?p1..p7|d|d1..d7}
 D=${D:-${D1:-}}
 MODEL_DIR_D=${MODEL_DIR_D:-${MODEL_DIR_D1:-}}
 [[ $ROLE != d1 ]] || ROLE=d
 case $ROLE in
-  p1) NODE_IP=${P1:-}; model_override=MODEL_DIR_P1 ;;
-  p2) NODE_IP=${P2:-}; model_override=MODEL_DIR_P2 ;;
-  p3) NODE_IP=${P3:-}; model_override=MODEL_DIR_P3 ;;
-  p4) NODE_IP=${P4:-}; model_override=MODEL_DIR_P4 ;;
-  d)  NODE_IP=${D:-};  model_override=MODEL_DIR_D ;;
-  d2) NODE_IP=${D2:-}; model_override=MODEL_DIR_D2 ;;
-  d3) NODE_IP=${D3:-}; model_override=MODEL_DIR_D3 ;;
+  p[1-7]) n=${ROLE#p}; pv="P$n"; NODE_IP=${!pv:-}; model_override="MODEL_DIR_P$n" ;;
+  d)      NODE_IP=${D:-}; model_override=MODEL_DIR_D ;;
+  d[2-7]) n=${ROLE#d}; dv="D$n"; NODE_IP=${!dv:-}; model_override="MODEL_DIR_D$n" ;;
   *) exit 2 ;;
 esac
 [[ -n $NODE_IP ]] || { echo "$ROLE: IP is empty in cluster.env" >&2; exit 2; }
 python3 tools/verify_runtime.py
-python3 - "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}" "${D:-}" "${D2:-}" "${D3:-}" <<'PYIP'
+python3 - "${P1:-}" "${P2:-}" "${P3:-}" "${P4:-}" "${P5:-}" "${P6:-}" "${P7:-}" "${D:-}" "${D2:-}" "${D3:-}" "${D4:-}" "${D5:-}" "${D6:-}" "${D7:-}" <<'PYIP'
 import ipaddress, sys
-p1, p2, p3, p4, d, d2, d3 = sys.argv[1:8]
-if not p1 or not d:
+p_vals = sys.argv[1:8]
+d_vals = sys.argv[8:15]
+if not p_vals[0] or not d_vals[0]:
     sys.exit("cluster.env: P1 and D (or D1) must be non-empty IPv4 addresses")
-raw = [s for s in (p1, p2, p3, p4, d, d2, d3) if s]
+raw = [s for s in (*p_vals, *d_vals) if s]
 ips = [ipaddress.IPv4Address(s) for s in raw]
 if len(set(ips)) != len(ips) or any(ip.is_loopback or ip.is_unspecified or ip.is_multicast for ip in ips):
     sys.exit("cluster.env: configured P/D hosts must be distinct host IPv4 addresses")
@@ -93,7 +90,7 @@ if [[ -n ${3:-} ]]; then
   [[ $D_STORE =~ ^[0-9]+$ ]] || { echo "$ROLE: D_store_GiB=$D_STORE must be a non-negative integer" >&2; exit 1; }
   [[ $SPARSE =~ ^[0-9]+$ ]] || { echo "$ROLE: D_sparse_GiB=$SPARSE must be a positive integer" >&2; exit 1; }
   ((SPARSE > 0 && SPARSE <= max_sparse)) || { echo "$ROLE: D_sparse_GiB=$SPARSE must be in 1..$max_sparse (DP=$D_DP TP=$D_TP 4 TiB MemFabric limit)" >&2; exit 1; }
-  if [[ $ROLE == d || $ROLE == d2 || $ROLE == d3 ]] && ((D_STORE > 0)); then
+  if [[ $ROLE =~ ^d([2-7])?$ ]] && ((D_STORE > 0)); then
     if /usr/local/bin/npu-smi info -t device-share -i 0 -c 0 2>/dev/null | grep -qi 'false'; then
       echo "$ROLE: NPU device-share is disabled (required when D_STORE=$D_STORE > 0); see README section 1" >&2
       exit 1
@@ -106,7 +103,7 @@ fi
 [[ $D_MAX_NUM_SEQS =~ ^[0-9]+$ ]] && ((D_MAX_NUM_SEQS >= 1)) || { echo "D_MAX_NUM_SEQS=$D_MAX_NUM_SEQS must be a positive integer" >&2; exit 1; }
 [[ $D_WATERMARK =~ ^0(\.[0-9]+)?$ ]] || { echo "D_WATERMARK=$D_WATERMARK must be in [0, 1)" >&2; exit 1; }
 case $P_PREFIX_CACHE in 0|1) ;; *) echo "P_PREFIX_CACHE=$P_PREFIX_CACHE must be 0 or 1" >&2; exit 1 ;; esac
-if [[ $ROLE == d || $ROLE == d2 || $ROLE == d3 ]]; then
+if [[ $ROLE =~ ^d([2-7])?$ ]]; then
   echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (D_DP=$D_DP D_TP=$D_TP EP=16 d_max_seqs=$D_MAX_NUM_SEQS wm=$D_WATERMARK indexer=$INDEXER_KV_DTYPE)"
 else
   echo "$ROLE: $NODE_IP on $IFACE, $MODEL_DIR -> /models/glm-q (P_DP=$P_DP P_TP=$P_TP EP=16 p_max_seqs=$P_MAX_NUM_SEQS indexer=$INDEXER_KV_DTYPE p_apc=$P_PREFIX_CACHE p_batched_tokens=$P_MAX_NUM_BATCHED_TOKENS)"
@@ -120,8 +117,8 @@ mkdir -p "$(dirname "$output")"; mkdir "$output"; mkdir "$output/logs"
 if [[ -n ${SUDO_USER:-} ]]; then chown "$SUDO_USER" "$output" "$output/logs"; fi
 chmod a+rX "$PWD/runs" "$PWD/runs/$CASE" "$PWD/runs/$CASE/$TRIAL" "$PWD/runs/$CASE/$TRIAL/$PHASE" "$output" "$output/logs" 2>/dev/null || true
 cp cluster.env cases.tsv "$output/"
-export P1 P2 P3 P4 D D2 D3 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS
-args=(); for var in P1 P2 P3 P4 D D2 D3 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
+export P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS
+args=(); for var in P1 P2 P3 P4 P5 P6 P7 D D2 D3 D4 D5 D6 D7 IFACE ROLE PHASE CASE TRIAL NODE_IP P_STORE SPARSE D_STORE P_DP D_DP P_MAX_NUM_SEQS D_MAX_NUM_SEQS D_WATERMARK INDEXER_KV_DTYPE P_PREFIX_CACHE P_MAX_NUM_BATCHED_TOKENS; do args+=(-e "$var"); done
 docker run -d --name "$NAME" --label experiment=glm52-3p1d --network host --shm-size 64g --ulimit memlock=-1:-1 \
   "${devices[@]}" "${mounts[@]}" "${args[@]}" \
   -v "$PWD:/deploy:ro" -v "$output:/run-data" -v "$MODEL_DIR:/models/glm-q:ro" \
@@ -131,7 +128,7 @@ inside() { docker exec -d "$NAME" bash "/deploy/services/$1.sh"; }
 if [[ $ROLE == p1 ]]; then inside master; fi
 for i in {1..90}; do curl --noproxy '*' -fsS "http://$P1:50089/metrics" -o /dev/null && break; sleep 2; done
 curl --noproxy '*' -fsS "http://$P1:50089/metrics" -o /dev/null
-if [[ $ROLE == d || $ROLE == d2 || $ROLE == d3 ]]; then
+if [[ $ROLE =~ ^d([2-7])?$ ]]; then
   inside d
   if ((D_STORE > 0)); then inside store_d; fi
 else

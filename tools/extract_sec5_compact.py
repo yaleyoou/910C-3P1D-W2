@@ -233,8 +233,8 @@ def main() -> None:
     w_hi = t0 + win_hi_rel
     w_dur = w_hi - w_lo
 
-    ps = [p for p in ("P1", "P2", "P3", "P4") if p in before]
-    ds_roles = [d for d in ("D", "D2", "D3") if d in before]
+    ps = [p for p in ("P1", "P2", "P3", "P4", "P5", "P6", "P7") if p in before]
+    ds_roles = [d for d in ("D", "D2", "D3", "D4", "D5", "D6", "D7") if d in before]
     d_plans = rh.load_d_plans(pdir, ds_roles, g, fetch_dlog=args.fetch_dlog, cache_fetched=False)
     d_host_gib = {dr: float(d_plans[dr]["host_gib_node"]) for dr in ds_roles}
     p_cap_gib = sum(float(before["master"][p + "_segment_total_capacity_bytes"]) for p in ps)
