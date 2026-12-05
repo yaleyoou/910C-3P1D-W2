@@ -147,10 +147,21 @@ def integrate_overlap_slice(
     }
 
 
-def prefix_hit_rates(samples: list[dict], ps: list[str], lo: float, hi: float) -> tuple[float | None, float | None]:
+def prefix_hit_rates(
+    samples: list[dict],
+    ps: list[str],
+    lo: float,
+    hi: float,
+    p_prefix_cache: int,
+    send_prompt_toks: float,
+) -> tuple[float | None, float | None]:
     sb_lo = rh.sample_at_or_before(samples, lo)
     sb_hi = rh.sample_at_or_before(samples, hi)
-    q = sum(max(0.0, float(sb_hi[p]["query"]) - float(sb_lo[p]["query"])) for p in ps)
+    if p_prefix_cache:
+        q = sum(max(0.0, float(sb_hi[p]["query"]) - float(sb_lo[p]["query"])) for p in ps)
+    else:
+        q_ext = sum(max(0.0, float(sb_hi[p]["ext_query"]) - float(sb_lo[p]["ext_query"])) for p in ps)
+        q = q_ext if q_ext > 0 else send_prompt_toks
     if q <= 0:
         return None, None
     loc = sum(max(0.0, float(sb_hi[p]["local_hit"]) - float(sb_lo[p]["local_hit"])) for p in ps)
@@ -260,7 +271,12 @@ def main() -> None:
     mean_t = statistics.fmean(ttfts) if ttfts else 0.0
     mean_tpot = statistics.fmean(tpots) if tpots else 0.0
 
-    hit_tot, hit_ext = prefix_hit_rates(samples, ps, w_lo, w_hi)
+    p_apc = int(g["p_prefix_cache"])
+    w_send_toks = float(sum(
+        int(e["expected_prompt_tokens"]) for e in sends
+        if (w_lo <= float(e["wall_time"]) <= w_hi if win_lo_rel == 0.0 else w_lo < float(e["wall_time"]) <= w_hi)
+    ))
+    hit_tot, hit_ext = prefix_hit_rates(samples, ps, w_lo, w_hi, p_apc, w_send_toks)
     hit_tot_s = f"{hit_tot:.2f}" if hit_tot is not None else "-"
     mc_hit_frac = (hit_ext / 100.0) if hit_ext is not None else 0.0
 
@@ -313,8 +329,8 @@ def main() -> None:
         f"win={win_lo_rel:.0f}-{win_hi_rel:.0f} n={len(w_done)} fev={fev_s}"
     )
     lines.append(
-        f"CFG : wm={wm} c={g.get('concurrency')} err={len(errs)} "
-        f"nullT={len(null_ttft)}({w_null_t}w) rec={rec_done}/{rec_miss}m/{rec_dup}d"
+        f"CFG : wm={wm} apc={p_apc} c={g.get('concurrency')} "
+        f"err={len(errs)} nullT={len(null_ttft)}({w_null_t}w) rec={rec_done}/{rec_miss}m/{rec_dup}d"
     )
     lines.append(
         f"THPT: out={out_toks/w_dur:.2f} in={in_toks/w_dur:.1f} "
@@ -379,8 +395,12 @@ def main() -> None:
         if dur < 60.0:
             break
         mid_m = ((b_lo + b_hi) * 0.5 - t0) / 60.0
-        b_ht, b_he = prefix_hit_rates(samples, ps, b_lo, b_hi)
         b_done = [r for r in dones if b_lo < float(r["end_unix"]) <= b_hi]
+        b_send_toks = float(sum(
+            int(e["expected_prompt_tokens"]) for e in sends
+            if (b_lo <= float(e["wall_time"]) <= b_hi if b_idx == 0 else b_lo < float(e["wall_time"]) <= b_hi)
+        ))
+        b_ht, b_he = prefix_hit_rates(samples, ps, b_lo, b_hi, p_apc, b_send_toks)
         b_out_tps = sum(int(r["usage"]["completion_tokens"]) for r in b_done) / dur
         b_ttfts = [float(r["ttft_s"]) for r in b_done if r.get("ttft_s") is not None]
         b_mean_t = statistics.fmean(b_ttfts) if b_ttfts else None
