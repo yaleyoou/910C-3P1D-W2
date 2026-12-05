@@ -677,8 +677,16 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
         sp_lo = max(t0, now_ref - max(120.0, min(600.0, elapsed)))
         spark_out_vals = compute_spark_buckets([(x[0], x[2]) for x in done_samples], sp_lo, now_ref, 14)
 
+    fatal_alert = None
+    fatal_p = os.path.join(d, "logs", "fatal-alert.json")
+    if os.path.isfile(fatal_p):
+        fatal_alert = json.loads(open(fatal_p, encoding="utf-8").read())
+
     # Status pill
-    if is_finished:
+    if fatal_alert is not None:
+        status_pill = f"{BG_RED} ✖ FATAL   {RST}"
+        status_name = "FATAL"
+    elif is_finished:
         status_pill = f"{BG_CYAN} ■ DONE    {RST}"
         status_name = "DONE"
     elif ev and dur_cfg > 0 and elapsed >= dur_cfg and inflight > 0:
@@ -821,7 +829,7 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
     chk_tok = int(params.get("p_max_num_batched_tokens") or run_env.get("P_MAX_NUM_BATCHED_TOKENS") or 4096)
     apc_on = "ON" if int(params.get("p_prefix_cache", run_env.get("P_PREFIX_CACHE", 1))) else "OFF"
     idx_dt = params.get("indexer_kv_dtype") or (dlog_info.get("indexer_kv_dtype") if dlog_info else None) or run_env.get("INDEXER_KV_DTYPE") or "bf16"
-    wm_val = dlog_info.get("watermark") if dlog_info else None
+    wm_val = params["d_watermark"] if "d_watermark" in params else (dlog_info.get("watermark") if dlog_info else None)
     wm_s = f"wm={wm_val:g}" if wm_val is not None else "wm=-"
     trial_short = trial_name[7:] if trial_name.startswith("agentx_") else trial_name
     phase_tag = f" {DIM}({phase}){RST}" if phase != "perf" else ""
@@ -984,6 +992,7 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
         "latency": {"ttft_s": ttft_st, "tpot_ms": tpot_st, "e2e_s": e2e_st},
         "prefix_hit_pct": {"total": p_hit_pct, "local": p_loc_pct, "external": p_ext_pct, "recent_60s": p_hit_60s},
         "d_dram_hits": dram_hits,
+        "fatal_alert": fatal_alert,
     }
 
     if m and ps and ds_roles:
@@ -1258,6 +1267,13 @@ def collect_and_render(args, dlog_cache: dict, saved_notice: str = "") -> tuple[
 
     out_lines = []
     out_lines.extend(header_box)
+    if fatal_alert is not None:
+        fa_rows = [
+            f"{RED_B}D_WATERMARK={fatal_alert['watermark']} 不足，触发 {fatal_alert['role']} "
+            f"({fatal_alert['host']}:dp{fatal_alert['dp']}) 抢占重算崩溃！请调大 cases.tsv 中 D_watermark 后重跑{RST}",
+            f"{YELLOW}SPARSE={fatal_alert['sparse_gib']}G/DP  resumed={fatal_alert['resumed_req_ids']}{RST}",
+        ]
+        out_lines.extend(render_box("✖ FATAL ALERT (D_WATERMARK 不足触发抢占重算)", fa_rows, W, border_color=RED, title_color=RED_B))
     out_lines.extend(hstack(left1_box, right1_box, gap=gap))
     out_lines.extend(hstack(left2_box, right2_box, gap=gap))
     out_lines.extend(bottom_box)

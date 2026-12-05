@@ -521,6 +521,33 @@ class SFAPDRD2HScheduler:
         )
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+        resumed = scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        if resumed:
+            role = _ov_os.environ["ROLE"]
+            wm = _ov_os.environ["D_WATERMARK"]
+            sparse = _ov_os.environ["SPARSE"]
+            p1 = _ov_os.environ["P1"]
+            sample_ids = sorted(resumed)[:3]
+            msg = (
+                f"D_WATERMARK={wm} 不足触发 D 端抢占重算崩溃 "
+                f"({role} {self.side_channel_host}:dp{self._dp_rank}, "
+                f"SPARSE={sparse}G, resumed={sample_ids})，"
+                "请调大 cases.tsv 中的 D_watermark 后重跑"
+            )
+            payload = {
+                "reason": "d_watermark_preemption",
+                "time": _ov_time.time(),
+                "role": role,
+                "host": self.side_channel_host,
+                "dp": self._dp_rank,
+                "watermark": float(wm),
+                "sparse_gib": int(sparse),
+                "resumed_req_ids": sample_ids,
+                "message": msg,
+            }
+            logger.error("FATAL_ALERT: %s", msg)
+            httpx.post(f"http://{p1}:8300/v1/fatal_alert", json=payload, timeout=3.0)
+            raise RuntimeError(msg)
         meta = SfaPDConsumerMetadata()
         context_requests = getattr(self, "_dspark_context_requests", {})
         for req_id in list(self._reqs_need_recv):

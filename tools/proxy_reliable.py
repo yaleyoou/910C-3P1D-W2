@@ -722,6 +722,21 @@ async def dispatch_prefill_batch(
         proxy_state.release_prefiller_kv(prefiller_idx, prefiller_score)
 
 
+@app.post("/v1/fatal_alert")
+async def fatal_alert(request: Request):
+    payload = await request.json()
+    logger.error("FATAL_ALERT received: %s", payload["message"])
+    alert_path = "/run-data/logs/fatal-alert.json"
+    if not os.path.exists(alert_path):
+        tmp_path = f"{alert_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False, indent=2)
+            fp.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, alert_path)
+    return {"status": "recorded"}
+
+
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     kv_transfer_params = await request.json()
