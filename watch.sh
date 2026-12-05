@@ -12,6 +12,7 @@ set -euo pipefail
 [[ -d /home/miniconda3/bin ]] && export PATH="/home/miniconda3/bin:$PATH"
 cd "$(dirname "$0")"
 exec python3 - "$@" <<'PY'
+from __future__ import annotations
 import argparse
 import concurrent.futures
 import glob
